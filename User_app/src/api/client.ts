@@ -5,6 +5,12 @@ import { API_BASE_URL } from '../config/env';
 
 import { DeviceEventEmitter } from 'react-native';
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    inlineServerErrors?: boolean;
+  }
+}
+
 export const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 30000, // 30s — handles Render free-tier cold start delays
@@ -13,7 +19,7 @@ export const api = axios.create({
 
 api.interceptors.request.use(async (config) => {
   const token = await AsyncStorage.getItem('gg_access_token');
-  if (token) {
+  if (token && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   return config;
@@ -31,19 +37,20 @@ api.interceptors.response.use(
       try {
         const savedUser = await AsyncStorage.getItem('gg_user');
         const parsedUser = savedUser ? JSON.parse(savedUser) : null;
-        if (parsedUser?.isVerified) {
+        const currentToken = await AsyncStorage.getItem('gg_access_token');
+        if (parsedUser?.isVerified && currentToken && error.config?.headers?.Authorization === `Bearer ${currentToken}`) {
           DeviceEventEmitter.emit('FORCE_LOGOUT');
         }
       } catch {
         // If we can't read the stored user, don't force logout.
       }
     }
-    if (
+    if (!error.config?.inlineServerErrors && (
       !error.response ||
       error.message === 'Network Error' ||
       error.code === 'ERR_NETWORK' ||
       error?.response?.status >= 500
-    ) {
+    )) {
       DeviceEventEmitter.emit('SERVER_ERROR_500');
     }
     return Promise.reject(error);

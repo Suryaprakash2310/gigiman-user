@@ -5,7 +5,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 // Removed unused CryptoJS import and client-side payment signing helper for security
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -51,6 +51,13 @@ import { AppTabsParamList } from '@/src/navigation/AppStack';
 import { useRecurringStore } from '@/src/store/recurringStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { CheckoutPanel } from '@/src/features/homeHelper/CheckoutPanel';
+import { checkoutRequest } from '@/src/features/homeHelper/checkout';
+import { calendarDate, calendarKey, isHomeHelperPackage, istDate, readPaymentMessage, regionSlug, selectedAvailableSlot } from '@/src/features/homeHelper/contract';
+import { useActiveBookingScreen, useHomeHelperAvailability } from '@/src/features/homeHelper/useAvailability';
+import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
+import { mapBookingToBookingItem } from '@/src/utils/mapBooking';
+
 import { isComingSoon } from '@/src/utils/serviceStatus';
 
 type Nav = BottomTabNavigationProp<AppTabsParamList, 'BookingTab'>;
@@ -62,6 +69,7 @@ interface Props {
       serviceData?: any;
       selectedAddress?: any;
       fromMain?: boolean;
+      recoveryOnly?: boolean;
       domainServiceId?: string;
     };
   };
@@ -77,12 +85,13 @@ interface ServiceCategory {
   servicecategoryImage?: string;
   description?: string;
   domainService?: string;
+  parentServiceName?: string;
   status?: string;
 }
 
 const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
-  const { serviceCategoryId, serviceData, fromMain, domainServiceId } = route?.params || {};
-  const { user } = useAuthContext();
+  const { serviceCategoryId, serviceData, fromMain, domainServiceId, recoveryOnly } = route?.params || {};
+  const { user, accessToken } = useAuthContext();
   const { theme } = useTheme();
   const styles = createStyles(theme);
   const navigation = useNavigation<any>();
@@ -121,6 +130,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         description: serviceData.description,
         servicecategoryImage: serviceData.servicecategoryImage || serviceData.servicecategroyImage || serviceData.serviceImage,
         domainService: serviceData.domainService,
+        parentServiceName: serviceData.parentServiceName || serviceData.domainServiceName,
         status: serviceData.status,
       };
     }
@@ -167,6 +177,56 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const [paying, setPaying] = useState(false);
   const [paymentHtml, setPaymentHtml] = useState<string | null>(null);
   const [showWebViewModal, setShowWebViewModal] = useState(false);
+
+  const screenActive = useActiveBookingScreen();
+  const [v2Day, setV2Day] = useState<string>();
+  const [v2Selection, setV2Selection] = useState<{ key: string; start: string }>();
+  const v2Gateway = useRef<{ owner: string; orderId: string; received: boolean; open: boolean } | null>(null);
+  const v2Opening = useRef(false);
+  const isActive = useRef(screenActive);
+  isActive.current = screenActive;
+  const v2Candidate = (item: { serviceCategoryName?: string; durationInMinutes?: number; domainService?: any; parentServiceName?: string }) =>
+    isHomeHelperPackage(item.serviceCategoryName || item.domainService?.domainName, item.durationInMinutes,
+      item.domainService?._id || item.domainService || domainServiceId) ||
+    isHomeHelperPackage(item.parentServiceName || item.domainService?.domainName, item.durationInMinutes);
+  const cartPackage = filteredCartItems.find(v2Candidate);
+  const packageId = recoveryOnly ? undefined : isCartCheckout ? cartPackage?.serviceCategoryId :
+    category && v2Candidate(category) ? category._id : undefined;
+  const regionHint = selectedAddress ? regionSlug(selectedAddress.region || user?.region) : '';
+  const longitude = selectedAddress?.longitude ?? selectedAddress?.location?.coordinates?.[0];
+  const latitude = selectedAddress?.latitude ?? selectedAddress?.location?.coordinates?.[1];
+  const addressKey = JSON.stringify([
+    user?._id, selectedAddress?._id, latitude, longitude, selectedAddress?.line1,
+    selectedAddress?.address, selectedAddress?.flatNo, selectedAddress?.apartmentName, selectedAddress?.floor,
+    selectedAddress?.area, selectedAddress?.landmark, selectedAddress?.title, selectedAddress?.receiverPhone, selectedAddress?.receiverName,
+  ]);
+  const addressLine = selectedAddress?.line1 || selectedAddress?.address;
+  const availability = useHomeHelperAvailability(screenActive, packageId, regionHint, bookingMode === 'schedule', v2Day, addressKey,
+    addressLine, longitude, latitude, Number(isCartCheckout ? cartPackage?.durationInMinutes : category?.durationInMinutes) || undefined);
+  const isV2 = Boolean(packageId) && availability.state !== 'disabled';
+  const selectedStart = v2Selection?.key === availability.queryKey
+    ? selectedAvailableSlot(availability.slots || [], v2Selection.start)?.serviceStartsAt : undefined;
+  useEffect(() => {
+    if (!selectedStart) setV2Selection(undefined);
+  }, [selectedStart, availability.queryKey]);
+  useEffect(() => {
+    if (availability.enabled && quantity > 1) setQuantity(1);
+  }, [availability.enabled, quantity]);
+
+  const clearV2Slot = useCallback(() => {
+    setV2Selection(undefined);
+    availability.invalidate();
+  }, [availability.invalidate]);
+  const checkout = useHomeHelperCheckout(user?._id, accessToken, screenActive, clearV2Slot);
+  useEffect(() => {
+    if (checkout.booking?.capacityCheckout.paymentState === 'CONFIRMED') {
+      upsertBooking(mapBookingToBookingItem(checkout.booking));
+    }
+  }, [checkout.booking, upsertBooking]);
+  const calendarMin = useMemo(() => isV2 ? calendarDate(availability.tomorrow) : new Date(Date.now() + 86400000),
+    [isV2, availability.tomorrow]);
+  const v2CalendarDate = useMemo(() => calendarDate(availability.date), [availability.date]);
+  const calendarMax = useMemo(() => isV2 ? calendarDate(availability.lastDay) : undefined, [isV2, availability.lastDay]);
 
   // Load service on mount
   useEffect(() => {
@@ -226,15 +286,15 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       if (route?.params?.selectedAddress) {
         setSelectedAddress(route.params.selectedAddress);
       }
-      loadSavedAddressesList();
-    }, [route?.params?.selectedAddress])
+      if (!recoveryOnly) loadSavedAddressesList();
+    }, [route?.params?.selectedAddress, recoveryOnly])
   );
 
   useEffect(() => {
-    if (!route?.params?.selectedAddress) {
+    if (!recoveryOnly && !route?.params?.selectedAddress) {
       loadDefaultAddress();
     }
-  }, [route?.params?.selectedAddress]);
+  }, [route?.params?.selectedAddress, recoveryOnly]);
 
   const loadDefaultAddress = async () => {
     try {
@@ -346,7 +406,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       setLoading(true);
       const res = await ServiceAPI.getServiceCategoryByIdAPI(serviceCategoryId);
       if (res?.serviceCategory) {
-        setCategory(res.serviceCategory);
+        setCategory({ ...res.serviceCategory, parentServiceName: res.serviceName, domainService: res.serviceCategory.domainService || res.domainServiceId || domainServiceId });
       }
     } catch (err) {
       console.error('Load service error:', err);
@@ -368,11 +428,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     } finally {
       setLoading(false);
     }
-  }, [serviceCategoryId, serviceData]);
+  }, [serviceCategoryId, serviceData, domainServiceId]);
 
   const handleQuantityIncrease = useCallback(() => {
+    if (availability.enabled) return;
     setQuantity((prev) => Math.min(prev + 1, 10));
-  }, []);
+  }, [availability.enabled]);
 
   const handleQuantityDecrease = useCallback(() => {
     setQuantity((prev) => Math.max(prev - 1, 1));
@@ -442,7 +503,42 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     setPaying(false);
   };
 
+  const closeV2Payment = () => {
+    if (v2Gateway.current) v2Gateway.current.open = false;
+    setShowWebViewModal(false);
+    resetPaymentFields();
+  };
+
+  const openV2Payment = async (selection?: Parameters<typeof checkout.run>[1]) => {
+    if (!user?._id || v2Opening.current || v2Gateway.current?.open) return;
+    v2Opening.current = true;
+    try {
+      const result = await checkout.run(selection ? 'start' : 'pay', selection);
+      if (!result || !isActive.current) return;
+      const { order } = result;
+      v2Gateway.current = { owner: user._id, orderId: order.orderId, open: true, received: false };
+      setPaymentHtml(injectRazorpayData({
+        htmlTemplate: razorpayHTML,
+        keyId: order.keyId,
+        orderId: order.orderId,
+        amountPaise: order.amount,
+        currency: order.currency,
+        serviceName: 'Home Helper',
+        serverTotalOnly: true,
+        paymentType: 'FULL',
+      }));
+      setShowWebViewModal(true);
+    } finally {
+      v2Opening.current = false;
+    }
+  };
+
   const handleCloseRazorpayModal = () => {
+    if (v2Gateway.current) {
+      closeV2Payment();
+      void checkout.run('recover');
+      return;
+    }
     Alert.alert(
       "Cancel Payment?",
       "Closing the payment screen will cancel your booking request.",
@@ -466,7 +562,22 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     );
   };
 
-  const handleWebViewMessage = async (event: any) => {
+  const handleWebViewMessage = async (event: any, gateway: typeof v2Gateway.current) => {
+    if (gateway) {
+      if (gateway !== v2Gateway.current || gateway.owner !== user?._id || gateway.received) return;
+      const evidence = readPaymentMessage(event.nativeEvent.data, gateway.orderId);
+      if (!evidence) return;
+      if (evidence === 'dismissed') {
+        if (!gateway.open) return;
+        closeV2Payment();
+        void checkout.run('recover');
+        return;
+      }
+      gateway.received = true;
+      closeV2Payment();
+      await checkout.run('verify', undefined, evidence);
+      return;
+    }
     try {
       const data = JSON.parse(event.nativeEvent.data);
 
@@ -556,7 +667,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     }
   };
 
-  const handleBookNow = useCallback(async () => {
+  const handleBookNow = async () => {
+    if (booking || paying || checkout.busy || v2Opening.current) return;
+    if (!checkout.ready || checkout.attempt) {
+      Alert.alert('Checkout status', 'Check the saved checkout before starting another booking.');
+      return;
+    }
     const isRegionAllowedLocal = 
       user?.isRegionAllowed !== false && 
       user?.regionAllowed !== false && 
@@ -583,7 +699,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       return;
     }
 
-    if (bookingMode === 'schedule') {
+    if (!isV2 && bookingMode === 'schedule') {
       if (!selectedDate || !selectedTime) {
         Alert.alert(
           'Schedule Required',
@@ -654,6 +770,43 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
       const addressText = addressParts.length > 0 ? addressParts.join(", ") : (selectedAddress.line1 || selectedAddress.address);
 
+      if (isV2) {
+        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const date = availability.date;
+        if (!packageId || !selectedStart || availability.state !== 'ready' ||
+          (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6))) {
+          clearV2Slot();
+          Alert.alert('Select a time', 'Choose an available Home Helper start time.');
+          return;
+        }
+        if (isCartCheckout && (filteredCartItems.length !== 1 || cartPackage?.quantity !== 1 || !cartPackage._id)) {
+          Alert.alert('Check your cart', 'Select exactly one Home Helper package at quantity one.');
+          return;
+        }
+        if (quantity !== 1 || !addressText || (!isCartCheckout && !category.serviceCategoryName)) {
+          Alert.alert('Check booking details', 'Select one package and a valid service address.');
+          return;
+        }
+        await openV2Payment({
+          query: { region: availability.region, serviceCategoryId: packageId, mode, date },
+          cartLineId: isCartCheckout ? cartPackage?._id : undefined,
+          request: checkoutRequest({
+            address: addressText,
+            coordinates: Number.isFinite(longitude) && Number.isFinite(latitude) ? [longitude, latitude] : undefined,
+            addressTitle: selectedAddress.title || '',
+            addressDetails: {
+              flatNo: selectedAddress.flatNo, floor: selectedAddress.floor || '',
+              apartmentName: selectedAddress.apartmentName, landmark: selectedAddress.landmark || '',
+              area: selectedAddress.area || selectedAddress.line1 || selectedAddress.address || '',
+              receiverPhone: selectedAddress.receiverPhone || '', receiverName: selectedAddress.receiverName || '',
+              title: selectedAddress.title || '',
+            },
+            couponCode: appliedCoupon?.code,
+          }, mode, selectedStart, isCartCheckout ? undefined : category.serviceCategoryName, domainServiceId),
+        });
+        return;
+      }
+
       const scheduleDateTime =
         bookingMode === 'schedule'
           ? new Date(
@@ -720,6 +873,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
       const bookingPrice = isCartCheckout ? filteredCartTotalPrice : (category.price * quantity);
 
+      v2Gateway.current = null;
       setCurrentBookingId(bookingId);
 
       // Directly create Razorpay order and open checkout
@@ -765,7 +919,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     } finally {
       setBooking(false);
     }
-  }, [user, category, bookingMode, selectedDate, selectedTime, quantity, appliedCoupon, navigation, upsertBooking, paymentType, selectedAddress]);
+  };
 
   const handleBack = useCallback(() => {
     if (navigation.canGoBack()) {
@@ -774,6 +928,89 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       navigation.navigate('MainServiceScreen');
     }
   }, [navigation]);
+
+  const gatewaySession = v2Gateway.current;
+  const paymentModal = (
+      <Modal
+        visible={showWebViewModal}
+        animationType="slide"
+        transparent={false}
+        onRequestClose={handleCloseRazorpayModal}
+      >
+        <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+          <View style={{
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            paddingHorizontal: 16,
+            paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 28) + 8 : (insets.top || 16) + 8,
+            paddingBottom: 14,
+            backgroundColor: '#ffffff',
+            borderBottomWidth: 1,
+            borderBottomColor: '#e2e8f0'
+          }}>
+            <AppText weight="bold" size="body" style={{ color: '#0F172A', fontSize: 16 }}>Secure Razorpay Checkout</AppText>
+            <TouchableOpacity
+              onPress={handleCloseRazorpayModal}
+              style={{ padding: 6 }}
+            >
+              <Ionicons name="close" size={24} color="#0F172A" />
+            </TouchableOpacity>
+          </View>
+          {paymentHtml && (
+            <WebView
+              originWhitelist={["*"]}
+              source={{ html: paymentHtml, baseUrl: "https://api.razorpay.com" }}
+              javaScriptEnabled={true}
+              domStorageEnabled={true}
+              onMessage={event => { void handleWebViewMessage(event, gatewaySession); }}
+              onShouldStartLoadWithRequest={handlePaymentShouldStartLoadWithRequest}
+              javaScriptCanOpenWindowsAutomatically={true}
+              setSupportMultipleWindows={false}
+              allowsInlineMediaPlayback={true}
+              mediaPlaybackRequiresUserAction={false}
+              sharedCookiesEnabled={true}
+              thirdPartyCookiesEnabled={true}
+              mixedContentMode="always"
+              startInLoadingState={true}
+              renderLoading={() => (
+                <View style={{ ...StyleSheet.absoluteFillObject, justifyContent: "center", alignItems: "center", backgroundColor: '#ffffff' }}>
+                  <ActivityIndicator size="large" color="#f97316" />
+                </View>
+              )}
+            />
+          )}
+        </View>
+      </Modal>
+  );
+
+  const checkoutPanel = (recoveryOnly || checkout.attempt || checkout.error) && (
+    <CheckoutPanel
+      attempt={checkout.attempt}
+      booking={checkout.booking}
+      busy={checkout.busy}
+      error={checkout.error}
+      onRefresh={() => { void checkout.run('recover'); }}
+      onPay={() => { void openV2Payment(); }}
+      onCancel={() => Alert.alert('Request cancellation?', 'Your payment status will be checked before cancellation completes.', [
+        { text: 'Keep booking', style: 'cancel' },
+        { text: 'Request cancellation', onPress: () => { void checkout.run('cancel'); } },
+      ])}
+      onDetails={serverBooking => {
+        upsertBooking(mapBookingToBookingItem(serverBooking));
+        navigation.navigate('BookingTab', { screen: 'BookingDetails', params: { bookingId: serverBooking._id } });
+      }}
+      onAcknowledge={() => { void checkout.run('acknowledge'); }}
+    />
+  );
+
+  if (recoveryOnly) return (
+    <View style={[styles.safe, { paddingTop: safeTop, paddingBottom: safeBottom }]}>
+      <AppHeader showBack onBackPress={handleBack} title="Home Helper Checkout" />
+      <ScrollView>{checkoutPanel}</ScrollView>
+      {paymentModal}
+    </View>
+  );
 
   // Loading state
   if (loading) {
@@ -853,6 +1090,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
+        {checkoutPanel}
         {isComingSoon(category?.status) && (
           <Animated.View
             entering={FadeInDown.duration(400)}
@@ -1089,6 +1327,8 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                 });
               } else {
                 setBookingMode(mode);
+                setV2Day(undefined);
+                setV2Selection(undefined);
                 setSelectedDate(null);
                 setSelectedTime(null);
               }
@@ -1101,6 +1341,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           <Animated.View entering={FadeInDown.duration(400)}>
             <ScheduleSelector
               isInstant={bookingMode === 'now'}
+              homeHelper={isV2 ? {
+                date: availability.date, selectedStart, slots: availability.slots,
+                state: availability.state === 'disabled' ? 'loading' : availability.state,
+                canCheck: availability.canCheck, refresh: availability.refresh,
+                select: start => setV2Selection({ key: availability.queryKey, start }),
+              } : undefined}
               serviceCategoryId={serviceCategoryId || category?._id}
               domainServiceId={domainServiceId || (typeof category?.domainService === 'string' ? category.domainService : (category?.domainService as any)?._id?.toString() || '')}
               selectedDate={selectedDate}
@@ -1226,7 +1472,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
           <View style={styles.priceDisplay}>
             <AppText size="body" weight="semibold" style={{ flexShrink: 1 }}>
-              {paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
+              {isV2 ? 'Estimated total' : paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
             </AppText>
             <View style={{ alignItems: 'flex-end', flexShrink: 1 }}>
               {discountAmount > 0 ? (
@@ -1265,7 +1511,8 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                       ? (paymentType === 'ADVANCE' ? 'Pay Advance & Schedule' : 'Pay & Schedule')
                       : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay & Book')
               }
-              disabled={isComingSoon(category?.status) || booking || paying || (bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
+              disabled={isComingSoon(category?.status) || booking || paying || checkout.busy || !checkout.ready ||
+                Boolean(checkout.attempt) || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
               onPress={handleBookNow}
               loading={booking || paying}
               variant="primary"
@@ -1286,14 +1533,16 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       {/* Modals */}
       <CalendarModal
         visible={showCalendar}
-        selectedDate={selectedDate}
+        selectedDate={isV2 ? v2CalendarDate : selectedDate}
         onClose={() => setShowCalendar(false)}
-        onSelect={setSelectedDate}
-        minDate={(() => {
-          const d = new Date();
-          d.setDate(d.getDate() + 1);
-          return d;
-        })()}
+        onSelect={date => {
+          if (isV2) {
+            setV2Day(calendarKey(date));
+            setV2Selection(undefined);
+          } else setSelectedDate(date);
+        }}
+        minDate={calendarMin}
+        maxDate={calendarMax}
       />
 
       {showTimePicker && (
@@ -1307,58 +1556,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         />
       )}
 
-      {/* Local WebView Modal for Razorpay Checkout */}
-      <Modal
-        visible={showWebViewModal}
-        animationType="slide"
-        transparent={false}
-        onRequestClose={handleCloseRazorpayModal}
-      >
-        <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
-          <View style={{
-            flexDirection: 'row',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            paddingHorizontal: 16,
-            paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 28) + 8 : (insets.top || 16) + 8,
-            paddingBottom: 14,
-            backgroundColor: '#ffffff',
-            borderBottomWidth: 1,
-            borderBottomColor: '#e2e8f0'
-          }}>
-            <AppText weight="bold" size="body" style={{ color: '#0F172A', fontSize: 16 }}>Secure Razorpay Checkout</AppText>
-            <TouchableOpacity
-              onPress={handleCloseRazorpayModal}
-              style={{ padding: 6 }}
-            >
-              <Ionicons name="close" size={24} color="#0F172A" />
-            </TouchableOpacity>
-          </View>
-          {paymentHtml && (
-            <WebView
-              originWhitelist={["*"]}
-              source={{ html: paymentHtml, baseUrl: "https://api.razorpay.com" }}
-              javaScriptEnabled={true}
-              domStorageEnabled={true}
-              onMessage={handleWebViewMessage}
-              onShouldStartLoadWithRequest={handlePaymentShouldStartLoadWithRequest}
-              javaScriptCanOpenWindowsAutomatically={true}
-              setSupportMultipleWindows={false}
-              allowsInlineMediaPlayback={true}
-              mediaPlaybackRequiresUserAction={false}
-              sharedCookiesEnabled={true}
-              thirdPartyCookiesEnabled={true}
-              mixedContentMode="always"
-              startInLoadingState={true}
-              renderLoading={() => (
-                <View style={{ ...StyleSheet.absoluteFillObject, justifyContent: "center", alignItems: "center", backgroundColor: '#ffffff' }}>
-                  <ActivityIndicator size="large" color="#f97316" />
-                </View>
-              )}
-            />
-          )}
-        </View>
-      </Modal>
+      {paymentModal}
 
       {/* ADDRESS SELECTION BOTTOM SHEET MODAL */}
       <Modal

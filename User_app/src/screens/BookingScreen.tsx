@@ -1,3 +1,8 @@
+import { getResumeBookingScreen } from '@/src/features/homeHelper/api';
+import { useAuthContext } from '@/src/context/AuthContext';
+import { useActiveBookingScreen } from '@/src/features/homeHelper/useAvailability';
+import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
+import { checkoutStatus } from '@/src/features/homeHelper/contract';
 import AppText from "@/src/components/ui/AppText";
 import { BookingItem, useBooking } from "@/src/context/BookingContext";
 import { mapBookingToBookingItem } from "../utils/mapBooking";
@@ -22,6 +27,8 @@ import { BookingParamList } from "../navigation/stacks/BookingStack";
 import { useRecurringStore } from "../store/recurringStore";
 import PlanCard from "../components/recurring/PlanCard";
 
+const ignoreSlotRefresh = () => {};
+
 type TabType = "ongoing" | "manualAssignment" | "upcoming" | "history" | "recurring";
 type BookingRouteProp = RouteProp<BookingParamList, "BookingsMain">;
 
@@ -33,6 +40,9 @@ export default function BookingScreen() {
   const { ongoing, upcoming, manualBookings } = useBooking();
   const { plans, fetchPlans } = useRecurringStore();
   const insets = useSafeAreaInsets();
+  const { user, accessToken } = useAuthContext();
+  const active = useActiveBookingScreen();
+  const checkout = useHomeHelperCheckout(user?._id, accessToken, active, ignoreSlotRefresh);
 
   const [activeTab, setActiveTab] = useState<TabType>("ongoing");
   const prevManualBookingsCount = useRef(manualBookings?.length || 0);
@@ -131,7 +141,12 @@ export default function BookingScreen() {
   const data = getTabData();
   const empty = data.length === 0;
 
-  const handleCardPress = (booking: BookingItem) => {
+  const handleCardPress = async (booking: BookingItem) => {
+    if (booking.capacityCheckout || checkout.attempt?.bookingId === booking._id) {
+      navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
+      return;
+    }
+
     if (booking.status === "cancelled") {
       navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
       return;
@@ -143,7 +158,8 @@ export default function BookingScreen() {
     }
 
     if (booking.status === "searching") {
-      navigation.navigate("Searching", { bookingId: booking._id });
+      const screen = await getResumeBookingScreen(booking._id);
+      navigation.navigate(screen, { bookingId: booking._id, activeTab });
       return;
     }
 
@@ -224,6 +240,21 @@ export default function BookingScreen() {
           }}
         />
       </View>
+
+      {(checkout.attempt || checkout.error) && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={{ marginHorizontal: 16, marginBottom: 8, padding: 12, backgroundColor: theme.colors.surface }}
+          onPress={() => navigation.navigate('ServiceTab', { screen: 'Booking', params: {
+            recoveryOnly: true, serviceCategoryId: undefined, domainServiceId: undefined, serviceData: undefined,
+          } })}
+        >
+          <AppText weight="bold">Home Helper checkout</AppText>
+          <AppText color="textMuted" size="caption">
+            {checkoutStatus(checkout.booking?.capacityCheckout, Boolean(checkout.attempt?.evidence))}
+          </AppText>
+        </TouchableOpacity>
+      )}
 
       {/* TABS */}
       <ScrollView

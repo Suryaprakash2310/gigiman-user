@@ -2,6 +2,7 @@ import React from "react";
 import { View, TouchableOpacity, StyleSheet } from "react-native";
 import { useNavigation } from "@react-navigation/native";
 import { useBooking } from "@/src/context/BookingContext";
+import { getResumeBookingScreen } from '@/src/features/homeHelper/api';
 import AppText from "@/src/components/ui/AppText";
 
 export default function ResumeBar() {
@@ -13,9 +14,10 @@ export default function ResumeBar() {
   const latest = getLatestActiveBooking();
   if (!latest) return null;
 
-  const handlePress = () => {
+  const handlePress = async () => {
     if (latest.status === "searching") {
-      navigation.navigate("BookingTab", { screen: "Searching", params: { bookingId: latest._id } });
+      const screen = latest.capacityCheckout ? 'BookingDetails' : await getResumeBookingScreen(latest._id);
+      navigation.navigate("BookingTab", { screen, params: { bookingId: latest._id } });
     }
     else if (
       [

@@ -34,6 +34,7 @@ export type BookingStatus =
 /*          BOOKING TYPE         */
 /* ============================= */
 export type BookingItem = {
+  capacityCheckout?: import('@/src/features/homeHelper/contract').CapacityStatus;
   _id: string;
   bookingCode?: string;
   serviceCategoryName: string;
@@ -430,7 +431,13 @@ export function BookingProvider({ children }: { children: ReactNode }) {
         const activeMapped = (active || []).map((b: any) => mapBookingToBookingItem(b));
         const scheduledMapped = (scheduled || []).map((b: any) => mapBookingToBookingItem(b));
 
-        setRawBookings([...activeMapped, ...scheduledMapped]);
+        setRawBookings(previous => {
+          const tracked = new Map(previous.filter(item => item.capacityCheckout).map(item => [item._id, item.capacityCheckout]));
+          return [...activeMapped, ...scheduledMapped].map(item => {
+            const capacityCheckout = item.capacityCheckout || tracked.get(item._id);
+            return capacityCheckout ? { ...item, capacityCheckout } : item;
+          });
+        });
         return; // ✅ Success — stop retrying
       } catch (err: any) {
         const isNetworkError =

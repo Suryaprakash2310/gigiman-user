@@ -19,7 +19,8 @@ export type ServiceParamList = {
   MainServiceScreen: undefined;
   ServiceCategory: {serviceName: string; domainId?: string;}
   Booking: {
-    serviceCategoryId: string;
+    serviceCategoryId?: string;
+    recoveryOnly?: boolean;
     selectedAddress?: any;
     serviceData?: any;
     fromMain?: boolean;

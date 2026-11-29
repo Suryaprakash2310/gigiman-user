@@ -87,7 +87,7 @@ export default function CalendarModal({ visible, onClose, onSelect, selectedDate
             const limitDate = minDate ? new Date(minDate) : new Date();
             limitDate.setHours(0, 0, 0, 0); // Normalize to midnight
 
-            const isPast = currentDate < limitDate;
+            const isPast = currentDate < limitDate || Boolean(maxDate && currentDate > maxDate);
 
             const isSelected = selectedDate &&
                 selectedDate.getDate() === i &&

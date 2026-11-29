@@ -3,6 +3,8 @@ export interface RazorpayInjectParams {
   keyId: string;
   amountPaise: number;
   orderId: string;
+  currency?: 'INR';
+  serverTotalOnly?: boolean;
   serviceName?: string;
   itemTotal?: number;
   convenienceFee?: number;
@@ -41,6 +43,8 @@ export const injectRazorpayData = (params: RazorpayInjectParams) => {
     .replace(/__AMOUNT__/g, String(amountPaise))
     .replace(/__AMOUNT_RUPEES__/g, amountRupees)
     .replace(/__ORDER_ID__/g, params.orderId)
+    .replace(/__PRICE_BREAKDOWN_STYLE__/g, params.serverTotalOnly ? 'style="display:none"' : '')
+    .replace(/__CURRENCY__/g, params.currency || 'INR')
     .replace(/__SERVICE_NAME__/g, params.serviceName || "Service Booking")
     .replace(/__ITEM_TOTAL__/g, String(itemTotal))
     .replace(/__CONVENIENCE_FEE__/g, String(convenienceFee))

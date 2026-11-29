@@ -41,6 +41,9 @@ import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
 import { useTheme } from "@/src/theme/useTheme";
 import { FEES } from "@/src/utils/enums/Fees";
+import { CheckoutStatusText, CheckoutTerms } from '@/src/features/homeHelper/CheckoutPanel';
+import { cancelCheckout, checkoutTransport } from '@/src/features/homeHelper/api';
+import { canPay, checkoutStatus } from '@/src/features/homeHelper/contract';
 import { mapBookingToBookingItem } from "@/src/utils/mapBooking";
 import api from "../api/client";
 import { BookingAPI } from "@/src/api/booking.api";
@@ -57,7 +60,7 @@ type DetailsRoute = RouteProp<BookingParamList, "BookingDetails">;
 
 export default function BookingOtp() {
   const { theme } = useTheme();
-  const { user } = useAuth();
+  const { user, accessToken } = useAuth();
   const insets = useSafeAreaInsets();
   const route = useRoute<DetailsRoute>();
   const { bookingId, activeTab } = route.params;
@@ -429,7 +432,7 @@ export default function BookingOtp() {
 
     const scheduleTimeStr = booking.scheduleDateTime;
 
-    if (isScheduledBooking && scheduleTimeStr) {
+    if (!booking.capacityCheckout && isScheduledBooking && scheduleTimeStr) {
       const scheduledTime = new Date(scheduleTimeStr).getTime();
       const currentTime = Date.now();
       const oneDayInMs = 24 * 60 * 60 * 1000;
@@ -449,6 +452,17 @@ export default function BookingOtp() {
   const handleCancelConfirm = async (reason: string) => {
     try {
       setCancelModalVisible(false);
+
+      if (booking?.capacityCheckout) {
+        try {
+          if (!accessToken) return;
+          await cancelCheckout(bookingId, accessToken, reason);
+        } catch {
+          Alert.alert('Cancellation status', 'Check this booking for the latest cancellation status.');
+        }
+        await fetchBooking();
+        return;
+      }
 
       // 1. Call cancellation API to ensure cancellation reason is stored and auto-refund is processed
       const res = await BookingAPI.cancelBooking(bookingId, reason);
@@ -1375,7 +1389,8 @@ export default function BookingOtp() {
         showShadow={true}
         onBackPress={handleBack}
         rightIcon={
-          booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status)
+          booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status) &&
+          !loading && !booking.capacityCheckout?.cancellationState && !booking.capacityCheckout?.refundState
             ? 'information-circle-outline'
             : undefined
         }
@@ -1388,6 +1403,27 @@ export default function BookingOtp() {
       >
         {PendingRequest && !Array.isArray(PendingRequest.parts) && (
           <Text>Loading parts...</Text>
+        )}
+        {booking.capacityCheckout && (
+          <AppCard style={{ padding: 14, marginBottom: 12, gap: 8 }}>
+            <CheckoutStatusText status={booking.capacityCheckout} />
+            <CheckoutTerms status={booking.capacityCheckout} />
+            <TouchableOpacity onPress={fetchBooking} disabled={loading} accessibilityRole="button">
+              <AppText color="primary">Check status</AppText>
+            </TouchableOpacity>
+            {canPay(booking.capacityCheckout) && user?._id && (
+              <TouchableOpacity accessibilityRole="button" onPress={async () => {
+                const attempt = await checkoutTransport(user._id).read().catch(() => undefined);
+                if (attempt?.bookingId === bookingId) {
+                  navigation.navigate('ServiceTab', { screen: 'Booking', params: { recoveryOnly: true } });
+                } else {
+                  Alert.alert('Payment status', 'Check your saved Home Helper checkout in Your Bookings or contact support.');
+                }
+              }}>
+                <AppText color="primary">Open checkout</AppText>
+              </TouchableOpacity>
+            )}
+          </AppCard>
         )}
         {/* Header Section */}
         <View style={styles.header}>
@@ -1455,7 +1491,9 @@ export default function BookingOtp() {
             />
           </Animated.View>
           <AppText size="h3" weight="bold" style={styles.headerTitle}>
-            {booking.status === 'completed'
+            {booking.capacityCheckout && ['searching', 'manual_assign', 'pending', 'confirmed'].includes(booking.status)
+              ? checkoutStatus(booking.capacityCheckout)
+              : booking.status === 'completed'
               ? 'Service Completed!'
               : booking.status === 'cancelled'
                 ? 'Booking Cancelled'
@@ -1577,7 +1615,7 @@ export default function BookingOtp() {
 
 
           {/* 4 Process Booking Tracker */}
-          {booking.status !== 'cancelled' && (booking.paymentStatus !== 'pending' && booking.paymentStatus !== 'unpaid') && (
+          {(!booking.capacityCheckout || isServiceAccepted) && booking.status !== 'cancelled' && (booking.paymentStatus !== 'pending' && booking.paymentStatus !== 'unpaid') && (
             <BookingProcessTracker booking={booking} />
           )}
 
@@ -1611,7 +1649,7 @@ export default function BookingOtp() {
 
 
           {/* Remaining Balance / Unpaid Payment */}
-          {booking && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
+          {booking && !loading && !booking.capacityCheckout && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
             <AppCard style={styles.balancePaymentCard}>
               <AppText weight="bold" size="h3" style={{ marginBottom: 12 }}>
                 {paymentLabel} Payment
@@ -1928,6 +1966,7 @@ export default function BookingOtp() {
                   Booking Summary
                 </AppText>
 
+                {!booking.capacityCheckout && (
                 <View style={styles.summaryRow}>
                   <AppText style={{ color: "#475569" }}>Service Time</AppText>
                   <AppText style={{ color: "#0F172A" }} weight="medium">
@@ -1952,6 +1991,8 @@ export default function BookingOtp() {
                         : (booking.dateLabel ? `${booking.dateLabel} ${booking.timeLabel || ""}` : "Immediate")}
                   </AppText>
                 </View>
+
+                )}
 
                 {booking.cartItems && booking.cartItems.length > 0 ? (
                   booking.cartItems.map((item, index) => (
@@ -1996,7 +2037,7 @@ export default function BookingOtp() {
                   </View>
                 ))}
 
-                {(booking.convenienceFee ?? FEES.CONVENIENCE_FEE) > 0 && (
+                {!booking.capacityCheckout && (booking.convenienceFee ?? FEES.CONVENIENCE_FEE) > 0 && (
                   <View style={styles.summaryRow}>
                     <AppText style={{ color: "#475569", flex: 1, marginRight: 8 }}>Convenience Fee</AppText>
                     <AppText style={{ color: "#0F172A", flexShrink: 0 }}>
@@ -2006,7 +2047,7 @@ export default function BookingOtp() {
                 )}
 
                 <View style={styles.divider} />
-                {booking.paymentStatus === 'partially_paid' && (booking.remainingAmount ?? 0) > 0 ? (
+                {booking.capacityCheckout ? null : booking.paymentStatus === 'partially_paid' && (booking.remainingAmount ?? 0) > 0 ? (
                   <>
                     <View style={styles.summaryRow}>
                       <AppText style={{ color: "#475569" }}>Total Price</AppText>

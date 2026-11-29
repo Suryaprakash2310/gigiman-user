@@ -349,6 +349,7 @@ export function mapBookingToBookingItem(
     address: booking.address || "",
 
     status: normalizeStatus(booking),
+    ...(booking.capacityCheckout && { capacityCheckout: booking.capacityCheckout }),
 
     otp: rawOtp != null ? String(rawOtp) : undefined,
 

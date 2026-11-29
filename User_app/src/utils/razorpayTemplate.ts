@@ -168,16 +168,16 @@ export const razorpayHTML = `
       <div class="service-title">__SERVICE_NAME__</div>
 
       <div class="breakdown-box">
-        <div class="breakdown-row">
+        <div class="breakdown-row" __PRICE_BREAKDOWN_STYLE__>
           <span>Item Total</span>
           <span>₹__ITEM_TOTAL__</span>
         </div>
         __DISCOUNT_ROW__
-        <div class="breakdown-row">
+        <div class="breakdown-row" __PRICE_BREAKDOWN_STYLE__>
           <span>Convenience Fee</span>
           <span>₹__CONVENIENCE_FEE__</span>
         </div>
-        <div class="divider"></div>
+        <div class="divider" __PRICE_BREAKDOWN_STYLE__></div>
         <div class="breakdown-row total">
           <span>__TOTAL_LABEL__</span>
           <span class="total-amount">₹__AMOUNT_RUPEES__</span>
@@ -197,7 +197,7 @@ export const razorpayHTML = `
       var options = {
         key: "__KEY__",
         amount: "__AMOUNT__",
-        currency: "INR",
+        currency: "__CURRENCY__",
         name: "Gigiman",
         description: "__DESCRIPTION__",
         order_id: "__ORDER_ID__",

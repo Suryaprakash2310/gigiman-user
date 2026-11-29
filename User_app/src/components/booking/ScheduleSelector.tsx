@@ -4,6 +4,7 @@ import { Ionicons } from '@expo/vector-icons';
 import AppText from '@/src/components/ui/AppText';
 import { useTheme } from '@/src/theme/useTheme';
 import apiClient from '@/src/api/client';
+import { istTime, Slot } from '@/src/features/homeHelper/contract';
 
 export interface ShiftSlotData {
   slotId: string;
@@ -38,7 +39,7 @@ interface ScheduleSelectorProps {
   onSelectSlot?: (date: Date, time: Date, slotId: string, slotLabel: string) => void;
 }
 
-const ScheduleSelector: React.FC<ScheduleSelectorProps> = ({
+const LegacyScheduleSelector: React.FC<ScheduleSelectorProps> = ({
   isInstant = false,
   serviceCategoryId,
   domainServiceId,
@@ -490,4 +491,72 @@ const createStyles = (theme: any) =>
     },
   });
 
-export default ScheduleSelector;
+interface HomeHelperScheduleProps {
+  date: string;
+  selectedStart?: string;
+  slots?: Slot[];
+  state: 'loading' | 'error' | 'ready';
+  canCheck: boolean;
+  refresh: () => void;
+  select: (start: string) => void;
+}
+
+export default function ScheduleSelector(props: ScheduleSelectorProps & { homeHelper?: HomeHelperScheduleProps }) {
+  const { theme } = useTheme();
+  const styles = createStyles(theme);
+  const availability = props.homeHelper;
+  if (!availability) return <LegacyScheduleSelector {...props} />;
+
+  const dateLabel = new Date(availability.date + 'T00:00:00+05:30').toLocaleDateString('en-IN', {
+    timeZone: 'Asia/Kolkata', weekday: 'short', month: 'short', day: 'numeric',
+  });
+  return (
+    <View style={styles.container}>
+      <View style={styles.headerRow}>
+        <View style={styles.heading}>
+          <Ionicons name={props.isInstant ? 'flash' : 'calendar'} size={18} color={theme.colors.primary} />
+          <AppText weight="bold" size="body" style={styles.title}>
+            {props.isInstant ? 'Select Instant Slot' : 'Schedule Later'}
+          </AppText>
+        </View>
+        <TouchableOpacity disabled={props.isInstant} onPress={props.onDatePress} accessibilityRole="button">
+          <AppText size="caption" style={styles.dayLabel}>{dateLabel} IST</AppText>
+        </TouchableOpacity>
+      </View>
+      {!availability.canCheck ? <AppText size="caption">Select a service address to check availability.</AppText>
+        : availability.state === 'loading' ? <ActivityIndicator color={theme.colors.primary} />
+        : availability.state === 'error' ? <AppText size="caption">Unable to check availability.</AppText>
+        : (
+          <>
+            {!availability.slots?.some(slot => slot.availableCount > 0) &&
+              <AppText size="caption" color="textMuted">No available slots for this day.</AppText>}
+            <View style={styles.slotsGrid}>
+              {availability.slots?.map(slot => {
+                const selected = slot.serviceStartsAt === availability.selectedStart;
+                const disabled = slot.availableCount <= 0;
+                return (
+                  <TouchableOpacity
+                    key={slot.serviceStartsAt}
+                    disabled={disabled}
+                    accessibilityRole="button"
+                    accessibilityState={{ disabled, selected }}
+                    onPress={() => availability.select(slot.serviceStartsAt)}
+                    style={[styles.slotBox, selected && styles.slotBoxActive, disabled && { opacity: 0.45 }]}
+                  >
+                    <AppText size="caption" style={[styles.slotBoxText, selected && styles.slotBoxTextActive]}>
+                      {istTime(slot.serviceStartsAt)}
+                    </AppText>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </>
+        )}
+      {availability.canCheck && (
+        <TouchableOpacity onPress={availability.refresh} accessibilityRole="button" style={{ paddingTop: 8 }}>
+          <AppText size="caption" color="primary">Refresh availability</AppText>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+}
