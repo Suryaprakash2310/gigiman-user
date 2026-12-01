@@ -18,6 +18,9 @@ import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
 import { BookingAPI } from "@/src/api/booking.api";
 import { useTheme } from "@/src/theme/useTheme";
+import api from "../api/client";
+import { BookingAPI } from "../api/booking.api";
+import { mapBookingToBookingItem } from "../utils/mapBooking";
 import CancellationModal from "@/src/components/CancellationModal";
 
 type Route = RouteProp<BookingParamList, "Searching">;
@@ -234,21 +237,32 @@ export default function BookingSearchScreen() {
     setCancelModalVisible(false);
     if (!allowLegacyEvent(bookingId)) {
       navigation.replace("BookingDetails", { bookingId });
-      return;
-    }
-    cancelInFlight.current = true;
+    };
+
+    socket.on("otp-generated", onOtpGenerated);
+
+    return () => {
+      socket.off("otp-generated", onOtpGenerated);
+    };
+  }, []);
+
+  const handleCancelConfirm = async (reason: string) => {
+    setCancelModalVisible(false);
     try {
-      await BookingAPI.cancelBooking(bookingId, reason);
-    } catch {
-      Alert.alert("Cancellation status", "Check booking details for the latest cancellation and refund status.");
-    } finally {
-      const current = await refreshBooking(bookingId, true);
-      cancelInFlight.current = false;
-      if (current?.status === "cancelled" && navigation.isFocused()) {
-        navigation.replace("BookingsMain", { activeTab: "history" });
+      const res = await BookingAPI.cancelBooking(bookingId, reason);
+      if (res?.booking) {
+        upsertBooking(mapBookingToBookingItem(res.booking));
       }
+    } catch (err) {
+      console.warn("Search cancel booking API error:", err);
     }
+    if (socket && socket.connected) {
+      socket.emit("user-cancel-booking", { bookingId, reason, cancelReason: reason });
+    }
+    cancelBooking(bookingId, reason);
+    navigation.navigate("BookingsMain", { activeTab: "history" });
   };
+
   const handleShowInfo = () => {
     Alert.alert(
       "Search Options",
