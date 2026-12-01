@@ -496,6 +496,7 @@ interface HomeHelperScheduleProps {
   selectedStart?: string;
   slots?: Slot[];
   state: 'loading' | 'error' | 'ready';
+  error?: string;
   canCheck: boolean;
   refresh: () => void;
   select: (start: string) => void;
@@ -506,6 +507,7 @@ export default function ScheduleSelector(props: ScheduleSelectorProps & { homeHe
   const styles = createStyles(theme);
   const availability = props.homeHelper;
   if (!availability) return <LegacyScheduleSelector {...props} />;
+  const slots = availability.slots?.filter(slot => slot.availableCount > 0);
 
   const dateLabel = new Date(availability.date + 'T00:00:00+05:30').toLocaleDateString('en-IN', {
     timeZone: 'Asia/Kolkata', weekday: 'short', month: 'short', day: 'numeric',
@@ -525,13 +527,13 @@ export default function ScheduleSelector(props: ScheduleSelectorProps & { homeHe
       </View>
       {!availability.canCheck ? <AppText size="caption">Select a service address to check availability.</AppText>
         : availability.state === 'loading' ? <ActivityIndicator color={theme.colors.primary} />
-        : availability.state === 'error' ? <AppText size="caption">Unable to check availability.</AppText>
+        : availability.state === 'error' ? <AppText size="caption">{availability.error}</AppText>
         : (
           <>
-            {!availability.slots?.some(slot => slot.availableCount > 0) &&
-              <AppText size="caption" color="textMuted">No available slots for this day.</AppText>}
+            {!slots?.some(slot => slot.availableCount > 0) &&
+              <AppText size="caption" color="textMuted">{props.isInstant ? 'Book Now is unavailable today. Choose Schedule Later.' : 'No available slots for this day.'}</AppText>}
             <View style={styles.slotsGrid}>
-              {availability.slots?.map(slot => {
+              {slots?.map(slot => {
                 const selected = slot.serviceStartsAt === availability.selectedStart;
                 const disabled = slot.availableCount <= 0;
                 return (

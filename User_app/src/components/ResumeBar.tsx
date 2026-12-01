@@ -15,8 +15,10 @@ export default function ResumeBar() {
   if (!latest) return null;
 
   const handlePress = async () => {
-    if (latest.status === "searching") {
-      const screen = latest.capacityCheckout ? 'BookingDetails' : await getResumeBookingScreen(latest._id);
+    if (latest.capacityCheckout) {
+      navigation.navigate("BookingTab", { screen: "BookingDetails", params: { bookingId: latest._id } });
+    } else if (latest.status === "searching") {
+      const screen = await getResumeBookingScreen(latest._id);
       navigation.navigate("BookingTab", { screen, params: { bookingId: latest._id } });
     }
     else if (

@@ -3,6 +3,7 @@ import AppCard from "@/src/components/ui/AppCard";
 import AppText from "@/src/components/ui/AppText";
 import { BookingItem } from "@/src/context/BookingContext";
 import { useTheme } from "@/src/theme/useTheme";
+import { checkoutStatus } from "@/src/features/homeHelper/contract";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import React from "react";
@@ -19,6 +20,11 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
   const styles = createStyles(theme);
 
   const getStatusConfig = () => {
+    const capacity = booking.capacityCheckout;
+    if (capacity && (["scheduled", "searching", "manual_assign"].includes(booking.status) ||
+      capacity.paymentState !== "CONFIRMED" || capacity.cancellationState || capacity.refundState)) {
+      return { label: checkoutStatus(capacity, false, booking.assignmentStatus), bg: "#DBEAFE", color: "#1D4ED8" };
+    }
     if (booking.assignmentStatus === "FAILED" && !booking.isManuallyAssigned) {
       return {
         label: "Awaiting manual assignment",
@@ -113,8 +119,6 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
 
   const statusConfig = getStatusConfig();
 
-  if (!statusConfig) return null; // safety
-
   const hasOtp = !!(booking.otp && !["completed", "cancelled", "otp_verified", "in_progress"].includes(booking.status));
   const isInProgress = booking.status === "in_progress" || booking.status === "otp_verified";
   const duration = booking.durationInMinutes || 60;
@@ -167,6 +171,8 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
     }
     return `${remMins.toString().padStart(2, '0')} : ${secs.toString().padStart(2, '0')}`;
   };
+
+  if (!statusConfig) return null;
 
   return (
     <TouchableOpacity activeOpacity={0.9} onPress={onPress}>

@@ -10,7 +10,7 @@ for (const extension of ['.ts', '.tsx']) {
   require.extensions[extension] = (module, filename) => {
     const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
       fileName: filename,
-      compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
     });
     module._compile(outputText, filename);
   };
@@ -18,7 +18,9 @@ for (const extension of ['.ts', '.tsx']) {
 
 const feature = '../src/features/homeHelper/';
 const contract = require(feature + 'contract');
-const { checkoutRequest, reserveCheckout, reconcileCheckout, attemptStorageKey } = require(feature + 'checkout');
+const { checkoutRequest, reserveCheckout, reconcileCheckout, attemptStorageKey, checkoutBookingTab, takeConfirmedCheckout } = require(feature + 'checkout');
+const { createBookingRecovery, mergeCapacityDetails, needsRecovery, shouldPollBooking } = require(feature + 'recovery');
+const { mapBookingToBookingItem } = require('../src/utils/mapBooking');
 const query = { date: '2026-11-30', region: 'trichy', mode: 'scheduled', serviceCategoryId: 'pkg-60' };
 const start = '2026-11-30T03:30:00.000Z';
 const selection = {
@@ -111,7 +113,7 @@ test('IST date rolls at 18:30 UTC, including the six-day horizon', () => {
   assert.equal(contract.calendarKey(contract.calendarDate('2026-12-06')), '2026-12-06');
 });
 
-test('schedule renders service starts in IST, disables zero-count slots, and leaves selection empty', () => {
+test('schedule renders available starts in IST and uses an empty state for zero capacity', () => {
   const primitive = tag => function Primitive({ children, disabled }) { return React.createElement(tag, { disabled }, children); };
   const ScheduleSelector = loadMocked('../src/components/booking/ScheduleSelector.tsx', {
     'react-native': {
@@ -128,20 +130,34 @@ test('schedule renders service starts in IST, disables zero-count slots, and lea
   const html = renderToStaticMarkup(React.createElement(ScheduleSelector, {
     homeHelper: { date: query.date, slots, state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
   }));
-  assert.match(html, /<button disabled=""><span>9:00\s*am/i);
+  assert.doesNotMatch(html, /9:00\s*am/i);
   assert.match(html, /<button><span>9:30\s*am/i);
   assert.equal(contract.selectedAvailableSlot(slots, start), undefined);
   assert.equal(contract.selectedAvailableSlot(slots), undefined);
+  const noToday = renderToStaticMarkup(React.createElement(ScheduleSelector, {
+    isInstant: true, homeHelper: { date: query.date, slots: [slots[0]], state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
+  }));
+  assert.match(noToday, /Book Now is unavailable today/);
+  assert.doesNotMatch(noToday, /9:00/);
+  const noSchedule = renderToStaticMarkup(React.createElement(ScheduleSelector, {
+    homeHelper: { date: query.date, slots: [slots[0]], state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
+  }));
+  assert.match(noSchedule, /No available slots for this day/);
+  assert.doesNotMatch(noSchedule, /9:00/);
 });
 
-test('only the explicit disabled response permits legacy fallback', () => {
-  assert.equal(contract.disabledResponse(failure(404, 'Home Helper capacity is disabled')), true);
-  for (const error of [new Error('timeout'), failure(401, ''), failure(500, ''), failure(404, 'Home Helper package not found')]) {
-    assert.equal(contract.disabledResponse(error), false);
-  }
-  assert.equal(contract.isHomeHelperPackage('Cleaning Team', 60), false);
-  assert.equal(contract.isHomeHelperPackage('Home Helper 90', 90), false);
-  assert.equal(contract.isHomeHelperPackage('Home Helper 120', 120), true);
+test('only an authoritative catalog response selects a checkout flow', () => {
+  assert.equal(contract.bookingFlow('home_helper_v2'), 'home_helper_v2');
+  assert.equal(contract.bookingFlow('legacy'), 'legacy');
+  assert.equal(contract.bookingFlow('Cleaning Assistance'), undefined);
+  assert.equal(contract.bookingFlow(undefined), undefined);
+  const id = '6a7297123169937ab899d870';
+  const instant = checkoutRequest({ address: 'Trichy' }, 'instant', start, 'Packing & Moving Help', undefined, id);
+  const scheduled = checkoutRequest({ address: 'Trichy' }, 'scheduled', start, undefined, undefined, id);
+  assert.equal(instant.serviceCategoryId, id);
+  assert.equal(instant.serviceStartsAt, start);
+  assert.equal(scheduled.serviceCategoryId, id);
+  assert.equal(scheduled.scheduleDateTime, start);
 });
 
 test('availability serializes requests and discards a stale package, date and address response', async () => {
@@ -151,10 +167,11 @@ test('availability serializes requests and discards a stale package, date and ad
   let fail = false;
   const api = {
     post: async (_url, body) => ({ data: { success: true, detectedRegion: body.coordinates[0] === 78 ? 'Trichy' : 'Chennai' } }),
-    get: async (_url, { params }) => {
+    get: async (url, { params }) => {
+      assert.equal(url, '/booking/v2/home-helper/availability');
       requests.push(params);
       if (requests.length === 1) await new Promise(resolve => { resolveFirst = resolve; });
-      if (fail) throw new Error('Network error');
+      if (fail) throw Object.assign(new Error('Network error'), { code: 'ERR_NETWORK' });
       return { data: { success: true, data: { ...params, durationMinutes: params.serviceCategoryId === 'pkg-60' ? 60 : 120,
         employeeCount: 1, timezone: 'Asia/Kolkata', slots: [{ serviceStartsAt: params.date + 'T03:30:00Z', availableCount: 1 }] } } };
     },
@@ -184,9 +201,38 @@ test('availability serializes requests and discards a stale package, date and ad
     const offline = render('pkg-120', desiredDate, 80);
     assert.equal(offline.state, 'error');
     assert.equal(offline.slots, undefined);
+    assert.match(offline.error, /internet connection/);
   } finally {
     runtime.dispose();
   }
+});
+
+test('paid checkout selects the booking tab once and ignores pending and duplicate responses', () => {
+  const handled = { current: undefined };
+  const attempt = { ...selection, key: 'same-attempt', bookingId: 'booking-1', evidence };
+  for (const state of ['ORDERED', 'ORDER_UNCERTAIN', 'CAPTURED_UNALLOCATED']) {
+    assert.equal(takeConfirmedCheckout(handled, attempt, booked(state)), undefined);
+  }
+  const paid = booked('CONFIRMED');
+  assert.equal(takeConfirmedCheckout(handled, { ...attempt, bookingId: 'other' }, paid), undefined);
+  assert.equal(takeConfirmedCheckout(handled, attempt, paid), paid);
+  assert.equal(takeConfirmedCheckout(handled, attempt, { ...paid }), undefined);
+  assert.equal(checkoutBookingTab('scheduled'), 'upcoming');
+  assert.equal(checkoutBookingTab('searching'), 'ongoing');
+  assert.equal(checkoutBookingTab('manual_assign'), 'manualAssignment');
+});
+
+test('restored checkout waits for confirmed backend evidence and keeps its original identity through handoff', async () => {
+  const { disk, transport } = backend();
+  const original = { ...selection, key: 'restored', bookingId: 'booking-1', orderId: evidence.razorpayOrderId, evidence };
+  await transport.write(original);
+  const restored = await reserveCheckout(transport, assert.fail);
+  const handled = { current: undefined };
+  transport.details = async () => booked('ORDER_UNCERTAIN');
+  assert.equal(takeConfirmedCheckout(handled, restored, await reconcileCheckout(transport, restored)), undefined);
+  transport.details = async () => booked('CONFIRMED');
+  assert.equal(takeConfirmedCheckout(handled, restored, await reconcileCheckout(transport, restored))._id, original.bookingId);
+  assert.deepEqual(JSON.parse(disk.attempt), original);
 });
 
 test('immutable checkout uses exact start and the same key after timeout, restart and a different selection', async () => {
@@ -237,11 +283,219 @@ test('Razorpay messages bind to the order and require backend verification', asy
       throw new Error('Connection lost');
     },
   });
-  assert.equal((await reconcileCheckout(transport, attempt)).capacityCheckout.paymentState, 'ORDERED');
+  assert.equal((await reconcileCheckout(transport, attempt, evidence)).capacityCheckout.paymentState, 'ORDERED');
   captured = true;
   const result = await reconcileCheckout(transport, attempt);
   assert.equal(result.totalPrice, 249);
   assert.match(contract.checkoutStatus(result.capacityCheckout), /Payment confirmed.*assignment pending/);
+});
+
+test('paid assignment failure stays recoverable and never offers payment', () => {
+  const booking = mapBookingToBookingItem({
+    _id: 'booking', status: 'confirmed', assignmentStatus: 'FAILED', paymentStatus: 'PAID',
+    capacityCheckout: status('CONFIRMED', { fulfillmentState: 'PENDING', serviceStartsAt: '2020-01-01T00:00:00Z' }),
+  });
+  assert.equal(booking.status, 'manual_assign');
+  assert.equal(booking.paymentStatus, 'paid');
+  assert.equal(needsRecovery(booking), true);
+  assert.equal(shouldPollBooking(booking), true);
+  assert.equal(contract.canPay(booking.capacityCheckout), false);
+  assert.match(contract.checkoutStatus(booking.capacityCheckout, false, booking.assignmentStatus), /Payment confirmed.*reviewing/);
+  assert.match(contract.checkoutStatus(booking.capacityCheckout, false, 'SEARCHING'), /taking longer/);
+});
+
+test('authenticated details replace reassigned provider and clear obsolete OTP and contact data', () => {
+  const base = { _id: 'booking', status: 'accepted', assignmentStatus: 'ASSIGNED', capacityCheckout: status('CONFIRMED') };
+  const original = mapBookingToBookingItem({ ...base, otp: 1234, technician: { name: 'First', phoneNo: 'first-phone' } });
+  const retrying = mergeCapacityDetails(original, mapBookingToBookingItem({
+    ...base, status: 'confirmed', assignmentStatus: 'SEARCHING', StartWorkOTP: 9999,
+  }));
+  assert.equal(retrying.name, undefined);
+  assert.equal(retrying.phone, undefined);
+  assert.equal(retrying.otp, undefined);
+  const assigned = mergeCapacityDetails(retrying, mapBookingToBookingItem({
+    ...base, otp: 5678, technician: { name: 'Second', phoneNo: 'second-phone' },
+  }));
+  assert.equal(assigned.name, 'Second');
+  assert.equal(assigned.phone, 'second-phone');
+  assert.equal(assigned.otp, '5678');
+  assert.equal(mapBookingToBookingItem({ _id: 'legacy', StartWorkOTP: 4321 }).otp, '4321');
+});
+
+test('detail requests share work, stay bounded, and abandon stale sessions', async () => {
+  const pending = new Map();
+  const applied = [];
+  const recovery = createBookingRecovery(id => new Promise(resolve => pending.set(id, resolve)),
+    booking => applied.push(booking._id));
+  const first = recovery.refresh('one');
+  assert.equal(recovery.refresh('one', true), first);
+  const other = ['two', 'three', 'four'].map(id => recovery.refresh(id));
+  assert.deepEqual([...pending.keys()], ['one', 'two', 'three']);
+  pending.get('one')({ _id: 'one' });
+  await first;
+  assert.ok(pending.has('four'));
+  recovery.dispose();
+  ['two', 'three', 'four'].forEach(id => pending.get(id)({ _id: id }));
+  assert.deepEqual(await Promise.all(other), [undefined, undefined, undefined]);
+  assert.deepEqual(applied, ['one']);
+});
+
+test('restart, reconnect, foreground, polling, and push read booking details for the authenticated owner', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const runtime = hooks();
+  const socketEvents = new Map();
+  const capacityId = '65a000000000000000000002';
+  const legacyId = '65a000000000000000000003';
+  let appListener, pushListener;
+  let server = { _id: capacityId, status: 'confirmed', assignmentStatus: 'FAILED', capacityCheckout: status('CONFIRMED') };
+  const reads = [];
+  const latest = new Map();
+  const { useBookingRecovery } = loadMocked(feature + 'useBookingRecovery', {
+    react: runtime.react,
+    'react-native': {
+      Platform: { OS: 'android' },
+      AppState: { currentState: 'active', addEventListener: (_, handler) => {
+        appListener = handler;
+        return { remove: () => { appListener = undefined; } };
+      } },
+    },
+    '@react-native-async-storage/async-storage': {
+      getItem: async key => key === 'gg_booking_recovery_owner' ? JSON.stringify([capacityId]) : null,
+      setItem: async () => {},
+    },
+    '@react-native-firebase/messaging': () => ({
+      onMessage: handler => { pushListener = handler; return () => { pushListener = undefined; }; },
+      onNotificationOpenedApp: () => () => {},
+      getInitialNotification: async () => null,
+    }),
+    '@/src/api/booking.api': { BookingAPI: {
+      getActiveBookings: async () => [{ _id: legacyId, status: 'searching' }],
+      getScheduledBookings: async () => [],
+      getBookingDetails: async (id, config) => {
+        assert.equal(config.headers.Authorization, 'Bearer token');
+        reads.push(id);
+        return id === capacityId ? server : { _id: legacyId, status: 'searching' };
+      },
+    } },
+    '@/src/socket/socket': { socket: {
+      on: (event, handler) => socketEvents.set(event, handler),
+      off: event => socketEvents.delete(event),
+    } },
+    '@/src/utils/mapBooking': { mapBookingToBookingItem },
+    './api': { checkoutTransport: () => ({ read: async () => undefined }) },
+  });
+  const apply = booking => latest.set(booking._id, booking);
+  const recovery = runtime.render(() => useBookingRecovery('owner', 'token', apply, () => {}));
+  await tick();
+  assert.equal(latest.get(capacityId).status, 'manual_assign');
+  assert.equal(recovery.allowLegacyEvent(capacityId), false);
+  assert.equal(recovery.allowLegacyEvent(legacyId), true);
+
+  server = { ...server, assignmentStatus: 'SEARCHING' };
+  t.mock.timers.tick(3_000);
+  socketEvents.get('connect')();
+  await tick();
+  assert.equal(latest.get(capacityId).status, 'searching');
+
+  server = { ...server, status: 'accepted', assignmentStatus: 'ASSIGNED', otp: 1234 };
+  t.mock.timers.tick(9_000);
+  await tick();
+  assert.equal(latest.get(capacityId).otp, '1234');
+
+  server = { ...server, otp: 5678 };
+  for (let repeat = 0; repeat < 3; repeat++) pushListener({ data: { bookingId: capacityId, otp: 9999 } });
+  const beforePush = reads.length;
+  t.mock.timers.tick(500);
+  await tick();
+  assert.equal(reads.length, beforePush + 1);
+  assert.equal(latest.get(capacityId).otp, '5678');
+
+  socketEvents.get('booking-updated')({ bookingId: capacityId, status: 'cancelled', otp: 1234 });
+  t.mock.timers.tick(500);
+  await tick();
+  assert.equal(latest.get(capacityId).status, 'accepted');
+  assert.equal(latest.get(capacityId).otp, '5678');
+
+  server = { ...server, status: 'cancelled', otp: undefined, capacityCheckout: status('CONFIRMED', { refundState: 'PENDING' }) };
+  t.mock.timers.tick(3_000);
+  appListener('active');
+  await tick();
+  assert.equal(latest.get(capacityId).status, 'cancelled');
+  assert.equal(contract.checkoutStatus(latest.get(capacityId).capacityCheckout), 'Refund pending');
+  runtime.dispose();
+  assert.equal(socketEvents.size, 0);
+  assert.equal(pushListener, undefined);
+  assert.equal(appListener, undefined);
+});
+
+test('saved evidence survives uncertainty without replaying verify or creating a duplicate order', async () => {
+  const attempt = { ...selection, key: 'key', bookingId: 'booking-1', orderId: evidence.razorpayOrderId };
+  let payment = booked('ORDERED');
+  let verifyCalls = 0;
+  let orderCalls = 0;
+  const { transport } = backend({
+    details: async () => payment,
+    verify: async () => { verifyCalls++; throw new Error('Verification response lost'); },
+  });
+  await transport.write(attempt);
+  const mount = () => {
+    const runtime = hooks();
+    const { useHomeHelperCheckout } = loadMocked(feature + 'useCheckout', {
+      react: runtime.react,
+      './api': {
+        checkoutTransport: () => transport,
+        createOrder: async () => { orderCalls++; },
+      },
+    });
+    return runtime.render(() => useHomeHelperCheckout('owner', 'token', false, () => {}));
+  };
+  await mount().run('verify', undefined, evidence);
+  assert.deepEqual((await transport.read()).evidence, evidence);
+  const restarted = mount();
+  await restarted.run('recover');
+  await restarted.run('pay');
+  assert.equal(verifyCalls, 1);
+  assert.equal(orderCalls, 0);
+  payment = booked('CAPTURED_UNALLOCATED', { refundState: 'FAILED_REVIEW' });
+  await restarted.run('recover');
+  await restarted.run('pay');
+  assert.equal(verifyCalls, 1);
+  assert.equal(orderCalls, 0);
+  assert.match(contract.checkoutStatus(payment.capacityCheckout), /support review/);
+
+  await transport.write(attempt);
+  payment = { ...booked('ORDERED'), paymentStatus: 'paid' };
+  await restarted.run('pay');
+  assert.equal(orderCalls, 0);
+  assert.equal(contract.canPay(status('ORDERED', { holdExpiresAt: '2020-01-01T00:00:00Z' })), false);
+});
+
+test('a lost cancellation response recovers pending refund without repeating the cancellation', async () => {
+  const runtime = hooks();
+  let payment = booked('CONFIRMED');
+  let cancelCalls = 0;
+  const { transport } = backend({ details: async () => payment });
+  await transport.write({ ...selection, key: 'key', bookingId: 'booking-1' });
+  const { useHomeHelperCheckout } = loadMocked(feature + 'useCheckout', {
+    react: runtime.react,
+    './api': {
+      checkoutTransport: () => transport,
+      cancelCheckout: async () => {
+        cancelCalls++;
+        payment = booked('CONFIRMED', { cancellationState: 'CANCELLED', refundState: 'VERIFYING' });
+        throw new Error('Cancellation response lost');
+      },
+    },
+  });
+  const render = () => runtime.render(() => useHomeHelperCheckout('owner', 'token', false, () => {}));
+  await render().run('cancel');
+  assert.equal(contract.checkoutStatus(render().booking.capacityCheckout), 'Refund pending');
+  await render().run('recover');
+  assert.equal(cancelCalls, 1);
+  assert.equal(contract.isResolved(render().booking.capacityCheckout), false);
+  payment = booked('CONFIRMED', { cancellationState: 'CANCELLED', refundState: 'PROCESSED' });
+  await render().run('recover');
+  assert.equal(contract.checkoutStatus(render().booking.capacityCheckout), 'Refund processed');
 });
 
 test('double taps reserve and launch once, recovery never launches, and duplicate evidence verifies once', async () => {
@@ -361,7 +615,6 @@ test('a disabled V2 response preserves the attempt and restart replays the same 
   const bookingId = '65a000000000000000000002';
   const disabled = { response: { status: 409, data: { code: 'V2_CHECKOUT_DISABLED' } } };
   assert.equal(contract.v2CheckoutDisabled(disabled), true);
-  assert.equal(contract.disabledResponse(disabled), false);
   const { checkoutTransport } = loadMocked(feature + 'api', {
     '@/src/api/client': { api: {
       get: assert.fail,

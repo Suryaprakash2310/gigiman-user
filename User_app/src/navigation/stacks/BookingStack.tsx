@@ -10,7 +10,7 @@ import AddEditAddressScreen from "@/src/screens/profile/AddEditAddressScreen";
 import MapPinLocationScreen from "@/src/screens/profile/MapPinLocationScreen";
 
 export type BookingParamList = {
-  BookingsMain: { activeTab?: string };
+  BookingsMain: { activeTab?: string; checkoutBookingId?: string };
   Searching: { bookingId: string };
   BookingDetails: { bookingId: string; activeTab?: string };
   Review: { bookingId: string };

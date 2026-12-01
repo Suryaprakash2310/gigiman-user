@@ -1,14 +1,23 @@
 import { useEffect, useRef } from "react";
 import { useNavigation } from "@react-navigation/native";
-import { Alert } from "react-native";
 import { socket } from "@/src/socket/socket";
 import { useBooking } from "@/src/context/BookingContext";
 import { useNotifications } from "@/src/context/NotificationContext";
+import { bookingIdFromSignal } from "@/src/features/homeHelper/recovery";
 import { mapBookingToBookingItem } from "@/src/utils/mapBooking";
+
+const phases = ["scheduled", "searching", "manual_assign", "accepted", "provider_started_trip",
+  "provider_on_the_way", "provider_arrived", "otp_verified", "in_progress", "completed"];
+
+function phase(status?: string) {
+  if (status === "cancelled") return phases.length;
+  if (status === "assigned" || status === "otp") return phases.indexOf("accepted");
+  return phases.indexOf(status || "");
+}
 
 export default function GlobalBookingListener() {
   const navigation = useNavigation<any>();
-  const { bookings, upsertBooking, updateStatus, updateBookingItem, refreshBookings } = useBooking();
+  const { bookings, upsertBooking, updateBookingItem, refreshBooking, allowLegacyEvent, signalBooking } = useBooking();
   const { addLocalNotification, fetchNotifications } = useNotifications();
 
   const bookingsRef = useRef(bookings);
@@ -16,30 +25,38 @@ export default function GlobalBookingListener() {
     bookingsRef.current = bookings;
   }, [bookings]);
 
+  const actions = useRef({ navigation, upsertBooking, updateBookingItem, addLocalNotification, fetchNotifications });
+  useEffect(() => { actions.current = { navigation, upsertBooking, updateBookingItem, addLocalNotification, fetchNotifications }; });
   useEffect(() => {
-    if (!socket) return;
+    let live = true;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const notifiedFailures = new Set<string>();
+    const completed = new Set<string>();
+    const accepted = new Set<string>();
     const onServicerAccepted = ({ booking, otp }: any) => {
-    
-
+      if (!booking?._id) return;
+      const previous = bookingsRef.current.find(item => item._id === String(booking._id));
+      if (accepted.has(booking._id) || (previous && ["in_progress", "completed", "cancelled"].includes(previous.status))) return;
+      accepted.add(booking._id);
       const mapped = mapBookingToBookingItem(booking, otp);
 
-      upsertBooking(mapped);
+      actions.current.upsertBooking(mapped);
 
-      // Avoid double navigation if the user is already on the Searching screen.
+      // Avoid duplicate navigation if the user is already on the Searching screen.
       // The Searching screen itself (BookingSearchScreen) handles replacing itself
       // with BookingDetails when the booking status updates.
-      const currentRoute = navigation.getCurrentRoute?.()?.name;
-      if (currentRoute === "Searching") {
+      const currentRoute = actions.current.navigation.getCurrentRoute?.()?.name;
+      if (currentRoute === "Searching" || currentRoute === "BookingDetails") {
         return;
       }
 
       if (mapped.assignmentStatus === "FAILED") {
-        navigation.navigate("BookingTab", {
+        actions.current.navigation.navigate("BookingTab", {
           screen: "BookingsMain",
           params: { activeTab: "manualAssignment" },
         });
       } else {
-        navigation.navigate("BookingTab", {
+        actions.current.navigation.navigate("BookingTab", {
           screen: "BookingDetails",
           params: { bookingId: booking._id },
         });
@@ -48,8 +65,11 @@ export default function GlobalBookingListener() {
 
     /* otp generated */
     const onOtpGenerated = ({ bookingId, otp }: any) => {
-      updateBookingItem(bookingId, {
-        status: "otp",
+      if (otp == null) return;
+      const current = bookingsRef.current.find(item => item._id === bookingId);
+      if (phase(current?.status) >= phase("otp_verified")) return;
+      actions.current.updateBookingItem(bookingId, {
+        status: phase(current?.status) > phase("accepted") ? current?.status : "otp",
         otp: String(otp),
       });
     };
@@ -58,7 +78,7 @@ export default function GlobalBookingListener() {
     const onTripStarted = (data: any) => {
       const id = String(data?.bookingId || data?.id || data?._id || (typeof data === "string" ? data : ""));
       if (!id) return;
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         status: "provider_started_trip",
         providerCoordinates:
           data?.latitude && data?.longitude
@@ -67,14 +87,13 @@ export default function GlobalBookingListener() {
         eta: data?.eta,
         ...(data?.otp ? { otp: String(data.otp) } : {}),
       });
-      refreshBookings?.();
     };
 
     /* provider on the way */
     const onProviderOnTheWay = (data: any) => {
       const id = String(data?.bookingId || data?.id || data?._id || (typeof data === "string" ? data : ""));
       if (!id) return;
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         status: "provider_on_the_way",
         providerCoordinates:
           data?.latitude && data?.longitude
@@ -83,7 +102,6 @@ export default function GlobalBookingListener() {
         eta: data?.eta,
         ...(data?.otp ? { otp: String(data.otp) } : {}),
       });
-      refreshBookings?.();
     };
 
     /* provider location update */
@@ -91,7 +109,7 @@ export default function GlobalBookingListener() {
       const id = String(data?.bookingId || data?.id || data?._id || "");
       if (!id) return;
       if (data?.latitude != null && data?.longitude != null) {
-        updateBookingItem(id, {
+        actions.current.updateBookingItem(id, {
           providerCoordinates: { latitude: Number(data.latitude), longitude: Number(data.longitude) },
           eta: data?.eta,
         });
@@ -102,11 +120,10 @@ export default function GlobalBookingListener() {
     const onProviderArrived = (data: any) => {
       const id = String(data?.bookingId || data?.id || data?._id || (typeof data === "string" ? data : ""));
       if (!id) return;
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         status: "provider_arrived",
         ...(data?.otp ? { otp: String(data.otp) } : {}),
       });
-      refreshBookings?.();
     };
 
     /* otp verified */
@@ -114,15 +131,17 @@ export default function GlobalBookingListener() {
       const id = String(data?.bookingId || data?.id || data?._id || (typeof data === "string" ? data : ""));
       if (!id) return;
       const nowIso = new Date().toISOString();
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         status: "otp_verified",
         serviceStartTime: data?.startTime || data?.startedAt || data?.serviceStartedAt || nowIso,
       });
-      refreshBookings?.();
-      setTimeout(() => {
-        updateBookingItem(id, { status: "in_progress" });
-        refreshBookings?.();
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (bookingsRef.current.find(item => item._id === id)?.status === "otp_verified") {
+          actions.current.updateBookingItem(id, { status: "in_progress" });
+        }
       }, 1500);
+      timers.add(timer);
     };
 
     /* service started */
@@ -130,26 +149,27 @@ export default function GlobalBookingListener() {
       const id = String(data?.bookingId || data?.id || data?._id || (typeof data === "string" ? data : ""));
       if (!id) return;
       const nowIso = new Date().toISOString();
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         status: "in_progress",
         serviceStartTime: data?.startTime || data?.startedAt || data?.serviceStartedAt || nowIso,
         ...(data?.serviceTimer || data?.timerStatus ? { serviceTimer: data.serviceTimer || data.timerStatus } : {}),
       });
-      refreshBookings?.();
     };
 
     /* timer status / tick */
     const onGlobalTimerStatus = (data: any) => {
       const id = String(data?.bookingId || data?.id || data?._id || "");
       if (!id) return;
-      updateBookingItem(id, {
+      actions.current.updateBookingItem(id, {
         serviceTimer: data,
         ...(data?.startTime || data?.startedAt ? { serviceStartTime: data.startTime || data.startedAt } : {}),
       });
     };
 
     const handleAssignmentFailure = (bookingId: string) => {
-      updateBookingItem(bookingId, { status: "manual_assign", assignmentStatus: "FAILED" });
+      if (notifiedFailures.has(bookingId)) return;
+      notifiedFailures.add(bookingId);
+      actions.current.updateBookingItem(bookingId, { status: "manual_assign", assignmentStatus: "FAILED" });
       
       const booking = bookingsRef.current.find(b => String(b._id) === String(bookingId));
       
@@ -157,8 +177,8 @@ export default function GlobalBookingListener() {
         _id: `failed_${bookingId}_${Date.now()}`,
         userId: null,
         title: "Service Provider Assignment in Progress",
-        message: "Your booking has been confirmed. We're finding the best service provider for your request. A technician will be assigned within 10–15 minutes. Thank you for your patience.",
-        description: "Booking advance payment is completed and admin will assign a service provider manually.",
+        message: "We need more time to assign a service provider. You can check your booking or contact support.",
+        description: "Provider assignment is being reviewed.",
         isRead: false,
         type: "FAILED_BOOKING" as const,
         createdAt: new Date().toISOString(),
@@ -171,16 +191,16 @@ export default function GlobalBookingListener() {
         }
       };
 
-      addLocalNotification(localNotification);
-      fetchNotifications?.(true);
+      actions.current.addLocalNotification(localNotification);
+      actions.current.fetchNotifications?.(true);
 
-      // Avoid double navigation if the user is already on the Searching screen.
-      const currentRoute = navigation.getCurrentRoute?.()?.name;
+      // Avoid duplicate navigation if the user is already on the Searching screen.
+      const currentRoute = actions.current.navigation.getCurrentRoute?.()?.name;
       if (currentRoute === "Searching") {
         return;
       }
 
-      navigation.navigate("BookingTab", {
+      actions.current.navigation.navigate("BookingTab", {
         screen: "BookingsMain",
         params: { activeTab: "manualAssignment" },
       });
@@ -203,7 +223,7 @@ export default function GlobalBookingListener() {
       }
     };
 
-    const onBookingCompleted = (payload: any) => {
+    const onBookingCompleted = async (payload: any) => {
       const id = String(
         payload?.bookingId ||
         payload?.id ||
@@ -215,126 +235,99 @@ export default function GlobalBookingListener() {
       );
       if (!id) return;
 
-      updateStatus(id, "completed");
-      refreshBookings?.();
-      fetchNotifications?.(true);
-
-      navigation.navigate("BookingTab", {
-        screen: "Review",
-        params: { bookingId: id },
-      });
+      if (completed.has(id)) return;
+      const current = await refreshBooking(id, true);
+      if (!live || completed.has(id) || current?.status !== "completed" || current.capacityCheckout) return;
+      completed.add(id);
+      actions.current.fetchNotifications(true);
+      actions.current.navigation.navigate("BookingTab", { screen: "Review", params: { bookingId: id } });
     };
-
-    /* user cancelled */
-    const onUserCancelBooking = (payload: any) => {
-      const id = payload?.bookingId || payload;
-      if (id) {
-        updateStatus(id, "cancelled");
-        Alert.alert("Booking Cancelled", "The user cancelled the booking");
-        navigation.replace?.("BookingsMain") || navigation.navigate("BookingsMain");
-      }
-    };
-
-    socket.on("servicer-accepted", onServicerAccepted);
-    socket.on("provider-accepted", onServicerAccepted);
-    socket.on("technician-accepted", onServicerAccepted);
-    socket.on("booking-accepted", onServicerAccepted);
-    socket.on("provider-started-trip", onTripStarted);
-    socket.on("trip-started", onTripStarted);
-    socket.on("servicer-started-trip", onTripStarted);
-    socket.on("technician-started-trip", onTripStarted);
-    socket.on("start-trip", onTripStarted);
-    socket.on("provider-on-the-way", onProviderOnTheWay);
-    socket.on("servicer-on-the-way", onProviderOnTheWay);
-    socket.on("technician-on-the-way", onProviderOnTheWay);
-    socket.on("on-the-way", onProviderOnTheWay);
-    socket.on("servicer-location-update", onServicerLocation);
-    socket.on("provider-location-update", onServicerLocation);
-    socket.on("technician-location-update", onServicerLocation);
-    socket.on("location-update", onServicerLocation);
-    socket.on("provider-arrived", onProviderArrived);
-    socket.on("servicer-arrived", onProviderArrived);
-    socket.on("technician-arrived", onProviderArrived);
-    socket.on("arrived", onProviderArrived);
-    socket.on("otp-generated", onOtpGenerated);
-    socket.on("start-service-otp", onOtpGenerated);
-    socket.on("booking-otp", onOtpGenerated);
-    socket.on("otp-verified", onOtpVerified);
-    socket.on("otp_verified", onOtpVerified);
-    socket.on("service-started", onServiceStarted);
-    socket.on("service_started", onServiceStarted);
-    socket.on("in-progress", onServiceStarted);
-    socket.on("service-in-progress", onServiceStarted);
-    socket.on("service-timer-started", onGlobalTimerStatus);
-    socket.on("booking-timer-status", onGlobalTimerStatus);
-    socket.on("timer-status", onGlobalTimerStatus);
-    socket.on("timer-update", onGlobalTimerStatus);
-    socket.on("timer-tick", onGlobalTimerStatus);
-    socket.on("service-timer", onGlobalTimerStatus);
-    socket.on("service-timer-update", onGlobalTimerStatus);
-    socket.on("service-timer-sync", onGlobalTimerStatus);
-    socket.on("job-timer-update", onGlobalTimerStatus);
-    socket.on("job-timer-status", onGlobalTimerStatus);
-    socket.on("no-servicer-available", onNoProvider);
-    socket.on("no-team-available", onNoTeam);
-    socket.on("booking-completed", onBookingCompleted);
-    socket.on("service-completed", onBookingCompleted);
-    socket.on("booking-complete", onBookingCompleted);
-    socket.on("service-complete", onBookingCompleted);
-    socket.on("service-finished", onBookingCompleted);
-    socket.on("user-cancel-booking", onUserCancelBooking);
-
+    const bindings: [string, (payload: any) => void][] = [
+      ["servicer-accepted", onServicerAccepted],
+      ["provider-accepted", onServicerAccepted],
+      ["technician-accepted", onServicerAccepted],
+      ["booking-accepted", onServicerAccepted],
+      ["provider-started-trip", onTripStarted],
+      ["trip-started", onTripStarted],
+      ["servicer-started-trip", onTripStarted],
+      ["technician-started-trip", onTripStarted],
+      ["start-trip", onTripStarted],
+      ["provider-on-the-way", onProviderOnTheWay],
+      ["servicer-on-the-way", onProviderOnTheWay],
+      ["technician-on-the-way", onProviderOnTheWay],
+      ["on-the-way", onProviderOnTheWay],
+      ["servicer-location-update", onServicerLocation],
+      ["provider-location-update", onServicerLocation],
+      ["technician-location-update", onServicerLocation],
+      ["location-update", onServicerLocation],
+      ["provider-arrived", onProviderArrived],
+      ["servicer-arrived", onProviderArrived],
+      ["technician-arrived", onProviderArrived],
+      ["arrived", onProviderArrived],
+      ["otp-generated", onOtpGenerated],
+      ["start-service-otp", onOtpGenerated],
+      ["booking-otp", onOtpGenerated],
+      ["otp-verified", onOtpVerified],
+      ["otp_verified", onOtpVerified],
+      ["service-started", onServiceStarted],
+      ["service_started", onServiceStarted],
+      ["in-progress", onServiceStarted],
+      ["service-in-progress", onServiceStarted],
+      ["service-timer-started", onGlobalTimerStatus],
+      ["booking-timer-status", onGlobalTimerStatus],
+      ["timer-status", onGlobalTimerStatus],
+      ["timer-update", onGlobalTimerStatus],
+      ["timer-tick", onGlobalTimerStatus],
+      ["service-timer", onGlobalTimerStatus],
+      ["service-timer-update", onGlobalTimerStatus],
+      ["service-timer-sync", onGlobalTimerStatus],
+      ["job-timer-update", onGlobalTimerStatus],
+      ["job-timer-status", onGlobalTimerStatus],
+      ["no-servicer-available", onNoProvider],
+      ["no-team-available", onNoTeam],
+      ["booking-completed", onBookingCompleted],
+      ["service-completed", onBookingCompleted],
+      ["booking-complete", onBookingCompleted],
+      ["service-complete", onBookingCompleted],
+      ["service-finished", onBookingCompleted],
+    ];
+    const targets = new Map([
+      [onServicerAccepted, "accepted"], [onTripStarted, "provider_started_trip"],
+      [onProviderOnTheWay, "provider_on_the_way"], [onProviderArrived, "provider_arrived"],
+      [onOtpVerified, "otp_verified"], [onServiceStarted, "in_progress"],
+      [onNoProvider, "manual_assign"], [onNoTeam, "manual_assign"],
+    ]);
+    const listeners = bindings.map(([event, handler]) => {
+      const applyLegacy = (id: string, payload: unknown) => {
+        const target = targets.get(handler);
+        const current = bookingsRef.current.find(item => item._id === id);
+        if (target && current && phase(current.status) > phase(target)) return;
+        handler(payload);
+      };
+      const listener = (payload: unknown) => {
+        const id = bookingIdFromSignal(payload);
+        if (!id) return;
+        const frequent = handler === onGlobalTimerStatus || handler === onServicerLocation;
+        if (allowLegacyEvent(id)) {
+          applyLegacy(id, payload);
+          if (!frequent) signalBooking(id);
+        } else if (!frequent) {
+          void refreshBooking(id).then(booking => {
+            if (!live || !booking) return;
+            if (booking.capacityCheckout) signalBooking(id);
+            else if (allowLegacyEvent(id)) applyLegacy(id, payload);
+          });
+        }
+      };
+      socket.on(event, listener);
+      return () => socket.off(event, listener);
+    });
     return () => {
-      socket.off("servicer-accepted", onServicerAccepted);
-      socket.off("provider-accepted", onServicerAccepted);
-      socket.off("technician-accepted", onServicerAccepted);
-      socket.off("booking-accepted", onServicerAccepted);
-      socket.off("provider-started-trip", onTripStarted);
-      socket.off("trip-started", onTripStarted);
-      socket.off("servicer-started-trip", onTripStarted);
-      socket.off("technician-started-trip", onTripStarted);
-      socket.off("start-trip", onTripStarted);
-      socket.off("provider-on-the-way", onProviderOnTheWay);
-      socket.off("servicer-on-the-way", onProviderOnTheWay);
-      socket.off("technician-on-the-way", onProviderOnTheWay);
-      socket.off("on-the-way", onProviderOnTheWay);
-      socket.off("servicer-location-update", onServicerLocation);
-      socket.off("provider-location-update", onServicerLocation);
-      socket.off("technician-location-update", onServicerLocation);
-      socket.off("location-update", onServicerLocation);
-      socket.off("provider-arrived", onProviderArrived);
-      socket.off("servicer-arrived", onProviderArrived);
-      socket.off("technician-arrived", onProviderArrived);
-      socket.off("arrived", onProviderArrived);
-      socket.off("otp-generated", onOtpGenerated);
-      socket.off("start-service-otp", onOtpGenerated);
-      socket.off("booking-otp", onOtpGenerated);
-      socket.off("otp-verified", onOtpVerified);
-      socket.off("otp_verified", onOtpVerified);
-      socket.off("service-started", onServiceStarted);
-      socket.off("service_started", onServiceStarted);
-      socket.off("in-progress", onServiceStarted);
-      socket.off("service-in-progress", onServiceStarted);
-      socket.off("service-timer-started", onGlobalTimerStatus);
-      socket.off("booking-timer-status", onGlobalTimerStatus);
-      socket.off("timer-status", onGlobalTimerStatus);
-      socket.off("timer-update", onGlobalTimerStatus);
-      socket.off("timer-tick", onGlobalTimerStatus);
-      socket.off("service-timer", onGlobalTimerStatus);
-      socket.off("service-timer-update", onGlobalTimerStatus);
-      socket.off("service-timer-sync", onGlobalTimerStatus);
-      socket.off("job-timer-update", onGlobalTimerStatus);
-      socket.off("job-timer-status", onGlobalTimerStatus);
-      socket.off("no-servicer-available", onNoProvider);
-      socket.off("no-team-available", onNoTeam);
-      socket.off("booking-completed", onBookingCompleted);
-      socket.off("service-completed", onBookingCompleted);
-      socket.off("booking-complete", onBookingCompleted);
-      socket.off("service-complete", onBookingCompleted);
-      socket.off("service-finished", onBookingCompleted);
-      socket.off("user-cancel-booking", onUserCancelBooking);
+      live = false;
+      timers.forEach(clearTimeout);
+      listeners.forEach(remove => remove());
     };
-  }, [socket]);
+  }, [allowLegacyEvent, refreshBooking, signalBooking]);
 
   return null;
 }

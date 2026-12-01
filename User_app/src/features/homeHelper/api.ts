@@ -45,9 +45,9 @@ export function checkoutTransport(owner: string, token?: string): CheckoutTransp
     },
     write: attempt => AsyncStorage.setItem(key, JSON.stringify(attempt)),
     clear: () => AsyncStorage.removeItem(key),
-    async reserve(attempt) {
+    async reserve(attempt, retry) {
       if (!config) throw new Error('Checkout session is unavailable');
-      if (!attempt.request.serviceCategoryName) {
+      if (!attempt.request.serviceCategoryName && (!retry || !attempt.request.serviceCategoryId)) {
         const { success, cart } = await CartAPI.getCart(config);
         const items = scopedCart(cart?.items || [], attempt.request.domainServiceId);
         if (!success || !Array.isArray(cart?.items)) throw new Error('Could not check the original cart');

@@ -3,7 +3,7 @@ import { injectRazorpayData } from '@/src/utils/razorpayInjector';
 import { handlePaymentShouldStartLoadWithRequest, razorpayHTML } from '@/src/utils/razorpayTemplate';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
-import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { StackActions, useFocusEffect, useNavigation } from '@react-navigation/native';
 // Removed unused CryptoJS import and client-side payment signing helper for security
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -52,8 +52,8 @@ import { useRecurringStore } from '@/src/store/recurringStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 import { CheckoutPanel } from '@/src/features/homeHelper/CheckoutPanel';
-import { checkoutRequest } from '@/src/features/homeHelper/checkout';
-import { calendarDate, calendarKey, isHomeHelperPackage, istDate, readPaymentMessage, regionSlug, selectedAvailableSlot } from '@/src/features/homeHelper/contract';
+import { checkoutBookingTab, checkoutRequest, confirmedCheckout, takeConfirmedCheckout } from '@/src/features/homeHelper/checkout';
+import { availabilityError, calendarDate, calendarKey, bookingFlow, istDate, readPaymentMessage, regionSlug, selectedAvailableSlot } from '@/src/features/homeHelper/contract';
 import { useActiveBookingScreen, useHomeHelperAvailability } from '@/src/features/homeHelper/useAvailability';
 import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
 import { mapBookingToBookingItem } from '@/src/utils/mapBooking';
@@ -85,6 +85,7 @@ interface ServiceCategory {
   servicecategoryImage?: string;
   description?: string;
   domainService?: string;
+  bookingFlow?: 'legacy' | 'home_helper_v2';
   parentServiceName?: string;
   status?: string;
 }
@@ -98,7 +99,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const insets = useSafeAreaInsets();
   const safeTop = insets.top > 0 ? insets.top : (Platform.OS === 'android' ? (StatusBar.currentHeight || 28) : 20);
   const safeBottom = Math.max(insets.bottom, 12);
-  const { upsertBooking } = useBooking();
+  const { bookings, upsertBooking, refreshBooking, refreshBookings } = useBooking();
   const convenienceFee = FEES.CONVENIENCE_FEE;
 
   const { cartItems, totalPrice: cartTotalPrice, clearCart, removeFromCart } = useCartContext();
@@ -185,13 +186,33 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const v2Opening = useRef(false);
   const isActive = useRef(screenActive);
   isActive.current = screenActive;
-  const v2Candidate = (item: { serviceCategoryName?: string; durationInMinutes?: number; domainService?: any; parentServiceName?: string }) =>
-    isHomeHelperPackage(item.serviceCategoryName || item.domainService?.domainName, item.durationInMinutes,
-      item.domainService?._id || item.domainService || domainServiceId) ||
-    isHomeHelperPackage(item.parentServiceName || item.domainService?.domainName, item.durationInMinutes);
-  const cartPackage = filteredCartItems.find(v2Candidate);
-  const packageId = recoveryOnly ? undefined : isCartCheckout ? cartPackage?.serviceCategoryId :
-    category && v2Candidate(category) ? category._id : undefined;
+  const cartIds = JSON.stringify(filteredCartItems.map(item => item.serviceCategoryId));
+  const [cartRouting, setCartRouting] = useState<{ key: string; homeIds?: string[]; failed?: boolean }>();
+  const [routingRetry, setRoutingRetry] = useState(0);
+  const [categoryRouteError, setCategoryRouteError] = useState<string>();
+  useEffect(() => {
+    if (!isCartCheckout || recoveryOnly || !screenActive) return;
+    let current = true;
+    const ids: string[] = JSON.parse(cartIds);
+    Promise.all([...new Set(ids)].map(async id => ({ id, flow: bookingFlow((await ServiceAPI.getServiceCategoryByIdAPI(id)).bookingFlow) })))
+      .then(routes => {
+        if (!current) return;
+        setCartRouting(routes.some(route => !route.flow)
+          ? { key: cartIds, failed: true }
+          : { key: cartIds, homeIds: routes.filter(route => route.flow === 'home_helper_v2').map(route => route.id) });
+      })
+      .catch(() => { if (current) setCartRouting({ key: cartIds, failed: true }); });
+    return () => { current = false; };
+  }, [cartIds, isCartCheckout, recoveryOnly, screenActive, routingRetry]);
+  const cartRoute = cartRouting?.key === cartIds ? cartRouting : undefined;
+  const cartPackage = filteredCartItems.find(item => cartRoute?.homeIds?.includes(item.serviceCategoryId));
+  const routeReady = isCartCheckout ? !!cartRoute?.homeIds : !!category?.bookingFlow &&
+    category._id.toLowerCase() === String(serviceCategoryId || serviceData?._id || '').toLowerCase();
+  const routeError = isCartCheckout
+    ? cartRoute?.failed ? 'Could not check booking options. Please try again.' : undefined
+    : categoryRouteError;
+  const packageId = recoveryOnly || !routeReady ? undefined : isCartCheckout ? cartPackage?.serviceCategoryId :
+    category?.bookingFlow === 'home_helper_v2' ? category._id : undefined;
   const regionHint = selectedAddress ? regionSlug(selectedAddress.region || user?.region) : '';
   const longitude = selectedAddress?.longitude ?? selectedAddress?.location?.coordinates?.[0];
   const latitude = selectedAddress?.latitude ?? selectedAddress?.location?.coordinates?.[1];
@@ -203,26 +224,36 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const addressLine = selectedAddress?.line1 || selectedAddress?.address;
   const availability = useHomeHelperAvailability(screenActive, packageId, regionHint, bookingMode === 'schedule', v2Day, addressKey,
     addressLine, longitude, latitude, Number(isCartCheckout ? cartPackage?.durationInMinutes : category?.durationInMinutes) || undefined);
-  const isV2 = Boolean(packageId) && availability.state !== 'disabled';
+  const isV2 = Boolean(packageId);
   const selectedStart = v2Selection?.key === availability.queryKey
     ? selectedAvailableSlot(availability.slots || [], v2Selection.start)?.serviceStartsAt : undefined;
   useEffect(() => {
     if (!selectedStart) setV2Selection(undefined);
   }, [selectedStart, availability.queryKey]);
   useEffect(() => {
-    if (availability.enabled && quantity > 1) setQuantity(1);
-  }, [availability.enabled, quantity]);
+    if (isV2 && quantity > 1) setQuantity(1);
+  }, [isV2, quantity]);
 
   const clearV2Slot = useCallback(() => {
     setV2Selection(undefined);
     availability.invalidate();
   }, [availability.invalidate]);
   const checkout = useHomeHelperCheckout(user?._id, accessToken, screenActive, clearV2Slot);
+  const confirmed = confirmedCheckout(checkout.attempt, checkout.booking);
+  const handedOffCheckout = useRef<string | undefined>(undefined);
+  const checkedConfirmation = useRef<string | undefined>(undefined);
+  const confirmedByRecovery = bookings.find(item => item._id === checkout.attempt?.bookingId &&
+    item.capacityCheckout?.paymentState === 'CONFIRMED' && !item.capacityCheckout.cancellationState &&
+    !item.capacityCheckout.refundState);
   useEffect(() => {
-    if (checkout.booking?.capacityCheckout.paymentState === 'CONFIRMED') {
-      upsertBooking(mapBookingToBookingItem(checkout.booking));
-    }
-  }, [checkout.booking, upsertBooking]);
+    if (!screenActive || checkout.busy || confirmed || !confirmedByRecovery ||
+        checkedConfirmation.current === confirmedByRecovery._id) return;
+    checkedConfirmation.current = confirmedByRecovery._id;
+    void checkout.run('recover');
+  }, [screenActive, checkout.busy, checkout.run, confirmed, confirmedByRecovery]);
+  useEffect(() => {
+    if (checkout.booking?._id) void refreshBooking(checkout.booking._id);
+  }, [checkout.booking?._id, checkout.booking?.capacityCheckout.paymentState, refreshBooking]);
   const calendarMin = useMemo(() => isV2 ? calendarDate(availability.tomorrow) : new Date(Date.now() + 86400000),
     [isV2, availability.tomorrow]);
   const v2CalendarDate = useMemo(() => calendarDate(availability.date), [availability.date]);
@@ -240,7 +271,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         domainService: domainServiceId || filteredCartItems[0]?.domainService?._id || filteredCartItems[0]?.domainService || '',
       });
       setLoading(false);
-    } else if (serviceCategoryId && serviceCategoryId !== 'undefined' && serviceCategoryId !== 'null' && serviceCategoryId !== 'cart') {
+    } else if ((serviceCategoryId || serviceData?._id) && serviceCategoryId !== 'undefined' && serviceCategoryId !== 'null' && serviceCategoryId !== 'cart') {
       loadService();
     } else if (serviceData && !category) {
       const formattedCategory: ServiceCategory = {
@@ -260,7 +291,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     } else {
       setLoading(false);
     }
-  }, [serviceCategoryId, isCartCheckout, filteredCartItems, filteredCartTotalPrice, domainServiceId]);
+  }, [serviceCategoryId, serviceData?._id, isCartCheckout, filteredCartItems, filteredCartTotalPrice, domainServiceId]);
 
   const loadSavedAddressesList = async () => {
     try {
@@ -399,17 +430,21 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
 
   const loadService = useCallback(async () => {
-    if (!serviceCategoryId || serviceCategoryId === 'undefined' || serviceCategoryId === 'null' || serviceCategoryId === 'cart') {
+    const categoryId = serviceCategoryId || serviceData?._id;
+    if (!categoryId || categoryId === 'undefined' || categoryId === 'null' || categoryId === 'cart') {
       return;
     }
     try {
       setLoading(true);
-      const res = await ServiceAPI.getServiceCategoryByIdAPI(serviceCategoryId);
+      setCategoryRouteError(undefined);
+      const res = await ServiceAPI.getServiceCategoryByIdAPI(categoryId);
+      const flow = bookingFlow(res?.bookingFlow);
+      if (!flow || !res?.serviceCategory) throw new Error('Booking route unavailable');
       if (res?.serviceCategory) {
-        setCategory({ ...res.serviceCategory, parentServiceName: res.serviceName, domainService: res.serviceCategory.domainService || res.domainServiceId || domainServiceId });
+        setCategory({ ...res.serviceCategory, parentServiceName: res.serviceName, domainService: res.domainServiceId, bookingFlow: flow });
       }
     } catch (err) {
-      console.error('Load service error:', err);
+      setCategoryRouteError(availabilityError(err));
       if (serviceData) {
         const formattedCategory: ServiceCategory = {
           _id: serviceData._id,
@@ -431,9 +466,9 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   }, [serviceCategoryId, serviceData, domainServiceId]);
 
   const handleQuantityIncrease = useCallback(() => {
-    if (availability.enabled) return;
+    if (isV2) return;
     setQuantity((prev) => Math.min(prev + 1, 10));
-  }, [availability.enabled]);
+  }, [isV2]);
 
   const handleQuantityDecrease = useCallback(() => {
     setQuantity((prev) => Math.max(prev - 1, 1));
@@ -497,17 +532,36 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     setCouponError('');
   };
 
-  const resetPaymentFields = () => {
+  const resetPaymentFields = useCallback(() => {
     setCurrentBookingId(null);
     setPaymentHtml(null);
     setPaying(false);
-  };
+  }, []);
 
-  const closeV2Payment = () => {
+  const closeV2Payment = useCallback(() => {
     if (v2Gateway.current) v2Gateway.current.open = false;
     setShowWebViewModal(false);
     resetPaymentFields();
-  };
+  }, [resetPaymentFields]);
+
+  useEffect(() => {
+    if (!screenActive || checkout.busy) return;
+    const tabs = navigation.getParent();
+    if (!tabs) return;
+    const booking = takeConfirmedCheckout(handedOffCheckout, checkout.attempt, confirmed);
+    if (!booking) return;
+    const item = mapBookingToBookingItem(booking);
+    closeV2Payment();
+    upsertBooking(item, true);
+    void refreshBooking(item._id, true);
+    void refreshBookings();
+    const stack = navigation.getState();
+    const leaveCheckout = stack.index > 0 ? StackActions.popToTop() : StackActions.replace('MainServiceScreen');
+    navigation.dispatch({ ...leaveCheckout, target: stack.key });
+    tabs.navigate('BookingTab', { screen: 'BookingsMain', params: {
+      activeTab: checkoutBookingTab(item.status), checkoutBookingId: item._id,
+    } });
+  }, [screenActive, checkout.busy, checkout.attempt, confirmed, closeV2Payment, navigation, upsertBooking, refreshBooking, refreshBookings]);
 
   const openV2Payment = async (selection?: Parameters<typeof checkout.run>[1]) => {
     if (!user?._id || v2Opening.current || v2Gateway.current?.open) return;
@@ -659,16 +713,23 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       } else {
         throw new Error(successRes.data?.message || "Failed to confirm payment on backend");
       }
-    } catch (err: any) {
-      console.error('Error in handleWebViewMessage:', err);
-      Alert.alert('Payment Error', err?.message || 'Failed to verify transaction');
+    } catch {
+      const id = currentBookingId;
+      if (id) void refreshBooking(id, true);
+      Alert.alert('Payment status', 'Check your booking for the latest payment status before trying again.', [
+        { text: 'Close', style: 'cancel' },
+        ...(id ? [{
+          text: 'View booking',
+          onPress: () => navigation.navigate('BookingTab', { screen: 'BookingDetails', params: { bookingId: id } } as any),
+        }] : []),
+      ]);
       setShowWebViewModal(false);
       resetPaymentFields();
     }
   };
 
   const handleBookNow = async () => {
-    if (booking || paying || checkout.busy || v2Opening.current) return;
+    if (booking || paying || checkout.busy || confirmed || handedOffCheckout.current || v2Opening.current) return;
     if (!checkout.ready || checkout.attempt) {
       Alert.alert('Checkout status', 'Check the saved checkout before starting another booking.');
       return;
@@ -696,6 +757,11 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
     if (!category) {
       Alert.alert('Service Error', 'Service details not found');
+      return;
+    }
+
+    if (!routeReady) {
+      Alert.alert('Booking unavailable', 'Could not check booking options. Please try again.');
       return;
     }
 
@@ -774,7 +840,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
         const date = availability.date;
         if (!packageId || !selectedStart || availability.state !== 'ready' ||
-          (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6))) {
+          (istDate(0, Date.parse(selectedStart)) !== date || (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6)))) {
           clearV2Slot();
           Alert.alert('Select a time', 'Choose an available Home Helper start time.');
           return;
@@ -802,7 +868,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
               title: selectedAddress.title || '',
             },
             couponCode: appliedCoupon?.code,
-          }, mode, selectedStart, isCartCheckout ? undefined : category.serviceCategoryName, domainServiceId),
+          }, mode, selectedStart, isCartCheckout ? undefined : category.serviceCategoryName, domainServiceId, packageId),
         });
         return;
       }
@@ -984,7 +1050,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       </Modal>
   );
 
-  const checkoutPanel = (recoveryOnly || checkout.attempt || checkout.error) && (
+  const checkoutPanel = !confirmed && (recoveryOnly || checkout.attempt || checkout.error) && (
     <CheckoutPanel
       attempt={checkout.attempt}
       booking={checkout.booking}
@@ -1050,11 +1116,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             style={styles.errorIcon}
           />
           <AppText weight="bold" size="h3" color="danger" style={styles.errorTitle}>
-            Service Not Found
+            {categoryRouteError ? 'Service temporarily unavailable' : 'Service Not Found'}
           </AppText>
           <AppText size="body" color="textMuted" style={styles.errorMessage}>
-            The service you're looking for is no longer available
+            {categoryRouteError || 'The service you’re looking for is no longer available.'}
           </AppText>
+          {categoryRouteError && <AppButton title="Try again" onPress={loadService} />}
         </View>
       </View>
     );
@@ -1294,6 +1361,10 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             selectedMode={bookingMode}
             onModeChange={(mode: 'now' | 'schedule' | 'recurring') => {
               if (mode === 'recurring') {
+                if (!routeReady || isV2) {
+                  Alert.alert('Recurring booking unavailable', isV2 ? 'Choose Book Now or Schedule Later for Home Helper.' : 'Could not check booking options. Please try again.');
+                  return;
+                }
                 const targetService: any = category || serviceData;
                 const actualPrice = targetService?.offerPrice != null 
                   ? Number(targetService.offerPrice)
@@ -1339,11 +1410,18 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         {/* Schedule Selector - Conditional */}
         {(bookingMode === 'schedule' || bookingMode === 'now') && (
           <Animated.View entering={FadeInDown.duration(400)}>
-            <ScheduleSelector
+            {!routeReady ? (
+              <TouchableOpacity disabled={!routeError} onPress={() => {
+                if (isCartCheckout) { setCartRouting(undefined); setRoutingRetry(value => value + 1); }
+                else void loadService();
+              }}>
+                <AppText>{routeError || 'Checking booking options…'}</AppText>
+              </TouchableOpacity>
+            ) : <ScheduleSelector
               isInstant={bookingMode === 'now'}
               homeHelper={isV2 ? {
                 date: availability.date, selectedStart, slots: availability.slots,
-                state: availability.state === 'disabled' ? 'loading' : availability.state,
+                state: availability.state, error: availability.error,
                 canCheck: availability.canCheck, refresh: availability.refresh,
                 select: start => setV2Selection({ key: availability.queryKey, start }),
               } : undefined}
@@ -1359,7 +1437,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                 if (slotId) setSelectedSlotId(slotId);
                 if (slotLabel) setSelectedSlotLabel(slotLabel);
               }}
-            />
+            />}
           </Animated.View>
         )}
 
@@ -1512,7 +1590,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                       : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay & Book')
               }
               disabled={isComingSoon(category?.status) || booking || paying || checkout.busy || !checkout.ready ||
-                Boolean(checkout.attempt) || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
+                Boolean(checkout.attempt) || !routeReady || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
               onPress={handleBookNow}
               loading={booking || paying}
               variant="primary"
@@ -1667,7 +1745,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                 <View style={styles.emptyAddressBox}>
                   <Ionicons name="search-outline" size={32} color="#94A3B8" />
                   <AppText size="small" color="textMuted" style={{ marginTop: 8, textAlign: "center" }}>
-                    No saved address matches "{addressSearchQuery}".
+                    No saved address matches &quot;{addressSearchQuery}&quot;.
                   </AppText>
                 </View>
               ) : (

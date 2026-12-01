@@ -1,4 +1,5 @@
 import apiClient from "./client";
+import type { AxiosRequestConfig } from "axios";
 
 const deduplicate = (bookings: any[]) => {
   if (!Array.isArray(bookings)) return [];
@@ -12,18 +13,23 @@ const deduplicate = (bookings: any[]) => {
 };
 
 export const BookingAPI = {
+  async getBookingDetails(id: string, config?: AxiosRequestConfig) {
+    const { data } = await apiClient.get("/booking/" + encodeURIComponent(id), config);
+    if (!data?.success || data.booking?._id !== id) throw new Error("Booking details unavailable");
+    return data.booking;
+  },
   async getUserBookings() {
     const res = await apiClient.get("/booking/history/user");
     return deduplicate(res.data.bookings);
   },
 
-  async getActiveBookings() {
-    const res = await apiClient.get("/booking/active/user");
+  async getActiveBookings(config?: AxiosRequestConfig) {
+    const res = await apiClient.get("/booking/active/user", config);
     return deduplicate(res.data.bookings);
   },
 
-  async getScheduledBookings() {
-    const res = await apiClient.get("/booking/scheduled/user");
+  async getScheduledBookings(config?: AxiosRequestConfig) {
+    const res = await apiClient.get("/booking/scheduled/user", config);
     return deduplicate(res.data.bookings);
   },
 

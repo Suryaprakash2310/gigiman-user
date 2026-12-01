@@ -1,5 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
-import { RouteProp, useNavigation, useRoute } from "@react-navigation/native";
+import { RouteProp, useFocusEffect, useNavigation, useRoute } from "@react-navigation/native";
 import CryptoJS from "crypto-js";
 import React, { useEffect, useState } from "react";
 import {
@@ -44,7 +44,6 @@ import { FEES } from "@/src/utils/enums/Fees";
 import { CheckoutStatusText, CheckoutTerms } from '@/src/features/homeHelper/CheckoutPanel';
 import { cancelCheckout, checkoutTransport } from '@/src/features/homeHelper/api';
 import { canPay, checkoutStatus } from '@/src/features/homeHelper/contract';
-import { mapBookingToBookingItem } from "@/src/utils/mapBooking";
 import api from "../api/client";
 import { BookingAPI } from "@/src/api/booking.api";
 import AppHeader from "../components/ui/AppHeader";
@@ -64,10 +63,27 @@ export default function BookingOtp() {
   const insets = useSafeAreaInsets();
   const route = useRoute<DetailsRoute>();
   const { bookingId, activeTab } = route.params;
-  const { getBookingById, upsertBooking, cancelBooking, updateBookingItem } = useBooking();
+  const { getBookingById, upsertBooking, updateBookingItem, refreshBooking, watchBooking, allowLegacyEvent } = useBooking();
 
   const [loading, setLoading] = useState(true);
   const booking = getBookingById(bookingId);
+  const isLegacy = allowLegacyEvent(bookingId);
+  const cancelInFlight = React.useRef(false);
+  const paymentModalTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(paymentModalTimer.current), [bookingId]);
+  const [evidenceBookingId, setEvidenceBookingId] = useState<string>();
+  const isCapacity = Boolean(booking?.capacityCheckout);
+  const hasPaymentEvidence = evidenceBookingId === bookingId;
+  useFocusEffect(React.useCallback(() => {
+    let active = true;
+    setEvidenceBookingId(undefined);
+    if (isCapacity && user?._id) {
+      void checkoutTransport(user._id).read().then(attempt => {
+        if (active && attempt?.bookingId === bookingId && attempt.evidence) setEvidenceBookingId(bookingId);
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [bookingId, isCapacity, user?._id]));
 
   const fee = booking?.convenienceFee ?? FEES.CONVENIENCE_FEE;
 
@@ -345,9 +361,9 @@ export default function BookingOtp() {
       } else {
         throw new Error(successRes.data?.message || "Failed to confirm payment on backend");
       }
-    } catch (err: any) {
-      console.error('Error in handleWebViewMessage:', err);
-      Alert.alert('Payment Error', err?.message || 'Failed to verify transaction');
+    } catch {
+      await fetchBooking(true);
+      Alert.alert('Payment status', 'Check the booking for the latest payment status before trying again.');
       setShowWebViewModal(false);
       setPaymentHtml(null);
       setPaying(false);
@@ -356,10 +372,18 @@ export default function BookingOtp() {
 
   const handleBalancePaymentOnline = async () => {
     try {
+      if (paying || !isLegacy) return;
       setPaying(true);
+      const current = await refreshBooking(bookingId, true);
+      if (!current || current.capacityCheckout || ["paid", "completed", "refunded"].includes(current.paymentStatus || "") ||
+        current.status === "cancelled") {
+        setShowPaymentSheet(false);
+        setPaying(false);
+        return;
+      }
 
       // Create order via backend
-      const payType = booking && booking.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
+      const payType = current.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
       const response = await api.post(`/booking/createorder/${bookingId}`, { paymentType: payType });
       const { keyId, orderId, amount } = response.data;
 
@@ -381,7 +405,8 @@ export default function BookingOtp() {
       resetPaymentSheetFields();
 
       setPaymentHtml(html);
-      setTimeout(() => {
+      clearTimeout(paymentModalTimer.current);
+      paymentModalTimer.current = setTimeout(() => {
         setShowWebViewModal(true);
       }, Platform.OS === 'ios' ? 350 : 50);
     } catch (err: any) {
@@ -450,59 +475,25 @@ export default function BookingOtp() {
   };
 
   const handleCancelConfirm = async (reason: string) => {
+    if (cancelInFlight.current || !accessToken) return;
+    cancelInFlight.current = true;
+    setCancelModalVisible(false);
     try {
-      setCancelModalVisible(false);
-
-      if (booking?.capacityCheckout) {
-        try {
-          if (!accessToken) return;
-          await cancelCheckout(bookingId, accessToken, reason);
-        } catch {
-          Alert.alert('Cancellation status', 'Check this booking for the latest cancellation status.');
-        }
-        await fetchBooking();
-        return;
+      const current = await refreshBooking(bookingId, true);
+      if (!current || ["completed", "cancelled", "in_progress"].includes(current.status) ||
+        current.capacityCheckout?.cancellationState || current.capacityCheckout?.refundState) return;
+      if (current.capacityCheckout) {
+        await cancelCheckout(bookingId, accessToken, reason);
+      } else {
+        await BookingAPI.cancelBooking(bookingId, reason);
       }
-
-      // 1. Call cancellation API to ensure cancellation reason is stored and auto-refund is processed
-      const res = await BookingAPI.cancelBooking(bookingId, reason);
-
-      // 2. Real-time socket sync
-      socket.emit("user-cancel-booking", { bookingId, reason, cancelReason: reason });
-
-      // 3. Update context state
-      cancelBooking(bookingId, reason);
-      if (res?.booking) {
-        updateBookingItem(bookingId, mapBookingToBookingItem(res.booking));
-      }
-
-      // 4. Alert user about refund / cancellation confirmation
-      const alertMsg = res?.message || "Booking cancelled successfully.";
-      Alert.alert("Booking Cancelled", alertMsg, [
-        {
-          text: "OK",
-          onPress: () => navigation.navigate("BookingsMain", { activeTab: "history" }),
-        },
-      ]);
-    } catch (err: any) {
-      console.warn("Cancel booking API error:", err);
-      socket.emit("user-cancel-booking", { bookingId, reason, cancelReason: reason });
-      cancelBooking(bookingId, reason);
-      Alert.alert(
-        "Booking Cancelled",
-        "Your booking cancellation has been recorded. Our team is processing any applicable refund.",
-        [
-          {
-            text: "OK",
-            onPress: () => navigation.navigate("BookingsMain", { activeTab: "history" }),
-          },
-        ]
-      );
+    } catch {
+      Alert.alert("Cancellation status", "Check this booking for the latest cancellation and refund status.");
+    } finally {
+      await fetchBooking(true);
+      cancelInFlight.current = false;
     }
   };
-
-
-
   const handleRejectService = async () => {
     const currentBooking = bookingRef.current;
     if (!serviceProposal || serviceActionLoading) return;
@@ -676,216 +667,28 @@ export default function BookingOtp() {
   };
 
   // Fetch full booking from API to ensure technician name is available
-  const fetchBooking = async () => {
-    try {
-      setLoading(true);
-      const res = await api.get(`/booking/${bookingId}`);
+  const fetchBooking = React.useCallback(async (force = false) => {
+    setLoading(true);
+    try { return await refreshBooking(bookingId, force); }
+    finally { setLoading(false); }
+  }, [bookingId, refreshBooking]);
 
-      const rawBooking = res.data?.booking || res.data?.data || res.data;
-      if (rawBooking && (rawBooking._id || rawBooking.id)) {
-        const mapped = mapBookingToBookingItem(rawBooking);
-
-        const currentBooking = bookingRef.current;
-        const currentStatus = currentBooking?.status;
-        const mappedStatus = mapped.status;
-
-        // If local state is already otp_verified or in_progress, don't revert to earlier status
-        const isCurrentlyActive = ['otp_verified', 'in_progress'].includes(currentStatus || '');
-        const isStaleRevert = isCurrentlyActive && !['completed', 'cancelled', 'in_progress', 'otp_verified'].includes(mappedStatus);
-
-        upsertBooking({
-          ...mapped,
-          status: isStaleRevert ? currentStatus! : mappedStatus,
-          serviceStartTime: mapped.serviceStartTime || currentBooking?.serviceStartTime,
-          otp: mapped.otp ?? currentBooking?.otp   // 🔑 PRESERVE OTP
-        });
-      } else {
-        console.warn(`[Flow Step 6 Warn] Unexpected backend response shape:`, res.data);
-      }
-    } catch (err: any) {
-      console.warn("Failed to fetch booking details:", err?.message || err);
-    } finally {
-      setLoading(false);
-    }
-  };
-
+  useFocusEffect(React.useCallback(() => watchBooking(bookingId), [bookingId, watchBooking]));
   useEffect(() => {
-    fetchBooking();
-    if (bookingId) {
+    void fetchBooking();
+    const join = () => {
+      if (!bookingId) return;
       socket.emit("join-tracking", { bookingId });
       socket.emit("join-booking", { bookingId });
       socket.emit("join", { bookingId });
       socket.emit("join", bookingId);
       socket.emit("join-room", bookingId);
       socket.emit("join-service-timer", { bookingId });
-    }
-  }, [bookingId]);
-
-  useEffect(() => {
-    if (!bookingId) return;
-
-    const handleOtpVerified = (data: any) => {
-      const incomingId = String(data?.bookingId || data?.id || data?._id || "");
-      if (incomingId && incomingId !== String(bookingId)) return;
-
-      console.log("⚡ [BookingOtp] OTP Verified socket event received:", data);
-
-      const nowIso = new Date().toISOString();
-      const startTime =
-        data?.startTime ||
-        data?.startedAt ||
-        data?.serviceStartedAt ||
-        data?.serviceStartTime ||
-        nowIso;
-
-      const durationMins = getBookingDuration(bookingRef.current);
-
-      // 1. Instantly update booking context to 'otp_verified' & record startTime
-      updateBookingItem(String(bookingId), {
-        status: "otp_verified",
-        serviceStartTime: startTime,
-        ...(data?.serviceTimer || data?.timerStatus ? { serviceTimer: data.serviceTimer || data.timerStatus } : {}),
-      });
-
-      // 2. Instantly calculate and show the Service Timer with 0 delay
-      const immediateTimer = parseAndSyncTimer(
-        {
-          startTime,
-          timerStatus: "RUNNING",
-          totalDurationMinutes: durationMins,
-          remainingSeconds: durationMins * 60,
-          isTimeBased: true,
-          ...data,
-        },
-        durationMins
-      );
-      if (immediateTimer) {
-        setTimerData(immediateTimer);
-      }
-
-      // 3. Smooth transition to 'in_progress' after 2.5 seconds
-      setTimeout(() => {
-        const curr = bookingRef.current;
-        if (curr?.status === "otp_verified") {
-          updateBookingItem(String(bookingId), {
-            status: "in_progress",
-          });
-        }
-      }, 2500);
-
-      // 4. Also fetch latest booking info from backend
-      fetchBooking();
     };
-
-    const handleServiceStarted = (data: any) => {
-      const incomingId = String(data?.bookingId || data?.id || data?._id || "");
-      if (incomingId && incomingId !== String(bookingId)) return;
-
-      console.log("⚡ [BookingOtp] Service Started socket event received:", data);
-
-      const nowIso = new Date().toISOString();
-      const startTime =
-        data?.startTime ||
-        data?.startedAt ||
-        data?.serviceStartedAt ||
-        data?.serviceStartTime ||
-        nowIso;
-
-      const durationMins = getBookingDuration(bookingRef.current);
-
-      updateBookingItem(String(bookingId), {
-        status: "in_progress",
-        serviceStartTime: startTime,
-        ...(data?.serviceTimer || data?.timerStatus ? { serviceTimer: data.serviceTimer || data.timerStatus } : {}),
-      });
-
-      const immediateTimer = parseAndSyncTimer(
-        {
-          startTime,
-          timerStatus: "RUNNING",
-          totalDurationMinutes: durationMins,
-          remainingSeconds: durationMins * 60,
-          isTimeBased: true,
-          ...data,
-        },
-        durationMins
-      );
-      if (immediateTimer) {
-        setTimerData(immediateTimer);
-      }
-
-      fetchBooking();
-    };
-
-    const handleTripOrArrival = (data: any) => {
-      const incomingId = String(data?.bookingId || data?.id || data?._id || "");
-      if (incomingId && incomingId !== String(bookingId)) return;
-
-      console.log("📍 [BookingOtp] Received trip/arrival/status socket update:", data);
-
-      // Immediate local update for faster UI response
-      if (data?.status || data?.eta || data?.latitude || data?.otp) {
-        updateBookingItem(String(bookingId), {
-          ...(data.status ? { status: data.status } : {}),
-          ...(data.eta ? { eta: data.eta } : {}),
-          ...(data.otp ? { otp: String(data.otp) } : {}),
-          ...(data.latitude && data.longitude ? {
-            providerCoordinates: { latitude: Number(data.latitude), longitude: Number(data.longitude) }
-          } : {})
-        });
-      }
-
-      fetchBooking();
-    };
-
-    socket.on("provider-started-trip", handleTripOrArrival);
-    socket.on("servicer-started-trip", handleTripOrArrival);
-    socket.on("trip-started", handleTripOrArrival);
-    socket.on("technician-started-trip", handleTripOrArrival);
-    socket.on("start-trip", handleTripOrArrival);
-    socket.on("provider-on-the-way", handleTripOrArrival);
-    socket.on("servicer-on-the-way", handleTripOrArrival);
-    socket.on("on-the-way", handleTripOrArrival);
-    socket.on("provider-arrived", handleTripOrArrival);
-    socket.on("servicer-arrived", handleTripOrArrival);
-    socket.on("technician-arrived", handleTripOrArrival);
-    socket.on("arrived", handleTripOrArrival);
-    socket.on("otp-generated", handleTripOrArrival);
-    socket.on("start-service-otp", handleTripOrArrival);
-
-    // Dedicated OTP Verified & Service Started listeners
-    socket.on("otp-verified", handleOtpVerified);
-    socket.on("otp_verified", handleOtpVerified);
-    socket.on("service-started", handleServiceStarted);
-    socket.on("service_started", handleServiceStarted);
-    socket.on("in-progress", handleServiceStarted);
-    socket.on("service-in-progress", handleServiceStarted);
-
-    return () => {
-      socket.off("provider-started-trip", handleTripOrArrival);
-      socket.off("servicer-started-trip", handleTripOrArrival);
-      socket.off("trip-started", handleTripOrArrival);
-      socket.off("technician-started-trip", handleTripOrArrival);
-      socket.off("start-trip", handleTripOrArrival);
-      socket.off("provider-on-the-way", handleTripOrArrival);
-      socket.off("servicer-on-the-way", handleTripOrArrival);
-      socket.off("on-the-way", handleTripOrArrival);
-      socket.off("provider-arrived", handleTripOrArrival);
-      socket.off("servicer-arrived", handleTripOrArrival);
-      socket.off("technician-arrived", handleTripOrArrival);
-      socket.off("arrived", handleTripOrArrival);
-      socket.off("otp-generated", handleTripOrArrival);
-      socket.off("start-service-otp", handleTripOrArrival);
-
-      socket.off("otp-verified", handleOtpVerified);
-      socket.off("otp_verified", handleOtpVerified);
-      socket.off("service-started", handleServiceStarted);
-      socket.off("service_started", handleServiceStarted);
-      socket.off("in-progress", handleServiceStarted);
-      socket.off("service-in-progress", handleServiceStarted);
-    };
-  }, [bookingId]);
-
+    if (socket.connected) join();
+    socket.on("connect", join);
+    return () => { socket.off("connect", join); };
+  }, [bookingId, fetchBooking]);
 
   useEffect(() => {
     const onExtraResponse = (data: any) => {
@@ -947,51 +750,28 @@ export default function BookingOtp() {
     });
   };
 
+  const parseTimerRef = React.useRef(parseAndSyncTimer);
+  parseTimerRef.current = parseAndSyncTimer;
+  const capacityTimer = isCapacity && booking?.status === "in_progress" ? booking.serviceTimer : undefined;
   useEffect(() => {
-    const onBookingCompleted = (payload: any) => {
-      const id = String(
-        payload?.bookingId ||
-        payload?.id ||
-        payload?._id ||
-        payload?.booking?._id ||
-        payload?.booking?.id ||
-        payload?.data?.bookingId ||
-        (typeof payload === "string" ? payload : "")
-      );
-      if (!id || String(id) !== String(bookingId)) return;
-
-      updateBookingItem(String(bookingId), { status: "completed" });
-      fetchBooking();
-      navigation.navigate("BookingTab", {
-        screen: "Review",
-        params: { bookingId: String(bookingId) },
-      });
-    };
-
-    socket.on("booking-completed", onBookingCompleted);
-    socket.on("service-completed", onBookingCompleted);
-    socket.on("booking-complete", onBookingCompleted);
-    socket.on("service-complete", onBookingCompleted);
-    socket.on("service-finished", onBookingCompleted);
-
-    return () => {
-      socket.off("booking-completed", onBookingCompleted);
-      socket.off("service-completed", onBookingCompleted);
-      socket.off("booking-complete", onBookingCompleted);
-      socket.off("service-complete", onBookingCompleted);
-      socket.off("service-finished", onBookingCompleted);
-    };
-  }, [bookingId]);
+    if (!capacityTimer) return;
+    const synced = parseTimerRef.current({ serviceTimer: capacityTimer });
+    if (synced) setTimerData(synced);
+  }, [capacityTimer]);
 
   useEffect(() => {
+    if (isCapacity) return;
+    const controller = new AbortController();
     const fetchTimerStatus = async () => {
       try {
-        const res = await api.get(`/booking/${bookingId}/timer-status`);
+        const res = await api.get(`/booking/${bookingId}/timer-status`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
         const synced = parseAndSyncTimer(res.data, getBookingDuration(bookingRef.current));
         if (synced) {
           setTimerData(synced);
         }
-      } catch (err) {
+      } catch {
+        if (controller.signal.aborted) return;
         // If timer-status endpoint not available, fallback to booking's own timestamps
         if (bookingRef.current) {
           const synced = parseAndSyncTimer(bookingRef.current, getBookingDuration(bookingRef.current));
@@ -1011,7 +791,7 @@ export default function BookingOtp() {
     const onTimerStatus = (data: any) => {
       if (!data) return;
       const incomingId = String(data.bookingId || data.id || data._id || "");
-      if (incomingId && incomingId !== String(bookingId)) return;
+      if (incomingId !== String(bookingId) || !allowLegacyEvent(bookingId)) return;
       const synced = parseAndSyncTimer(data, getBookingDuration(bookingRef.current));
       if (synced) {
         setTimerData(synced);
@@ -1024,23 +804,19 @@ export default function BookingOtp() {
     socket.on("timer-update", onTimerStatus);
     socket.on("timer-tick", onTimerStatus);
     socket.on("service-timer", onTimerStatus);
-    socket.on("extra-timer-extended", (data: any) => {
-      const synced = parseAndSyncTimer(data, getBookingDuration(bookingRef.current));
-      if (synced) {
-        setTimerData(synced);
-      }
-    });
+    socket.on("extra-timer-extended", onTimerStatus);
 
     return () => {
+      controller.abort();
       socket.off("service-timer-started", onTimerStatus);
       socket.off("booking-timer-status", onTimerStatus);
       socket.off("timer-status", onTimerStatus);
       socket.off("timer-update", onTimerStatus);
       socket.off("timer-tick", onTimerStatus);
       socket.off("service-timer", onTimerStatus);
-      socket.off("extra-timer-extended");
+      socket.off("extra-timer-extended", onTimerStatus);
     };
-  }, [bookingId, booking?.status, booking?.durationInMinutes, booking?.serviceStartTime]);
+  }, [bookingId, booking?.status, booking?.durationInMinutes, booking?.serviceStartTime, allowLegacyEvent, isCapacity]);
 
   // Real-time 1-second countdown tick with timestamp reconciliation
   useEffect(() => {
@@ -1357,11 +1133,14 @@ export default function BookingOtp() {
             <Ionicons name="receipt-outline" size={36} color="#64748B" />
           </View>
           <AppText weight="bold" size="h3" style={{ color: "#0F172A", marginBottom: 6, textAlign: "center" }}>
-            No Booking Selected
+            Booking details unavailable
           </AppText>
           <AppText color="textMuted" style={{ textAlign: "center", fontSize: 14, lineHeight: 20, marginBottom: 20 }}>
-            View your active, scheduled, and past service bookings.
+            Check again for the latest booking status.
           </AppText>
+          <TouchableOpacity accessibilityRole="button" onPress={() => { void fetchBooking(true); }}>
+            <AppText color="primary" style={{ marginBottom: 16 }}>Check status</AppText>
+          </TouchableOpacity>
           <TouchableOpacity
             style={{
               backgroundColor: theme.colors.primary,
@@ -1390,7 +1169,7 @@ export default function BookingOtp() {
         onBackPress={handleBack}
         rightIcon={
           booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status) &&
-          !loading && !booking.capacityCheckout?.cancellationState && !booking.capacityCheckout?.refundState
+          !loading && (isLegacy || booking.capacityCheckout) && !booking.capacityCheckout?.cancellationState && !booking.capacityCheckout?.refundState
             ? 'information-circle-outline'
             : undefined
         }
@@ -1406,12 +1185,15 @@ export default function BookingOtp() {
         )}
         {booking.capacityCheckout && (
           <AppCard style={{ padding: 14, marginBottom: 12, gap: 8 }}>
-            <CheckoutStatusText status={booking.capacityCheckout} />
+            <CheckoutStatusText status={booking.capacityCheckout} assignmentStatus={booking.assignmentStatus} hasEvidence={hasPaymentEvidence} />
             <CheckoutTerms status={booking.capacityCheckout} />
-            <TouchableOpacity onPress={fetchBooking} disabled={loading} accessibilityRole="button">
+            <TouchableOpacity accessibilityRole="button" onPress={() => navigation.navigate("ProfileTab", { screen: "HelpCenterPage" })}>
+              <AppText color="primary">Get support</AppText>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => { void fetchBooking(true); }} disabled={loading} accessibilityRole="button">
               <AppText color="primary">Check status</AppText>
             </TouchableOpacity>
-            {canPay(booking.capacityCheckout) && user?._id && (
+            {canPay(booking.capacityCheckout) && !hasPaymentEvidence && !["paid", "completed"].includes(booking.paymentStatus || "") && user?._id && (
               <TouchableOpacity accessibilityRole="button" onPress={async () => {
                 const attempt = await checkoutTransport(user._id).read().catch(() => undefined);
                 if (attempt?.bookingId === bookingId) {
@@ -1491,8 +1273,8 @@ export default function BookingOtp() {
             />
           </Animated.View>
           <AppText size="h3" weight="bold" style={styles.headerTitle}>
-            {booking.capacityCheckout && ['searching', 'manual_assign', 'pending', 'confirmed'].includes(booking.status)
-              ? checkoutStatus(booking.capacityCheckout)
+            {booking.capacityCheckout && ['searching', 'manual_assign', 'scheduled'].includes(booking.status)
+              ? checkoutStatus(booking.capacityCheckout, hasPaymentEvidence, booking.assignmentStatus)
               : booking.status === 'completed'
               ? 'Service Completed!'
               : booking.status === 'cancelled'
@@ -1649,7 +1431,7 @@ export default function BookingOtp() {
 
 
           {/* Remaining Balance / Unpaid Payment */}
-          {booking && !loading && !booking.capacityCheckout && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
+          {booking && !loading && isLegacy && !booking.capacityCheckout && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
             <AppCard style={styles.balancePaymentCard}>
               <AppText weight="bold" size="h3" style={{ marginBottom: 12 }}>
                 {paymentLabel} Payment

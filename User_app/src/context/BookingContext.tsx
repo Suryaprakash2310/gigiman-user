@@ -1,5 +1,4 @@
 import { socket } from "@/src/socket/socket";
-import { mapBookingToBookingItem } from "@/src/utils/mapBooking";
 import { useAuthContext } from "@/src/context/AuthContext";
 import React, {
   createContext,
@@ -10,7 +9,8 @@ import React, {
   useState,
 } from "react";
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { BookingAPI } from "../api/booking.api";
+import { mergeCapacityDetails, needsRecovery } from "@/src/features/homeHelper/recovery";
+import { useBookingRecovery } from "@/src/features/homeHelper/useBookingRecovery";
 
 /* ============================= */
 /*          STATUS TYPE          */
@@ -120,7 +120,7 @@ type BookingContextType = {
   upcoming: BookingItem[];
   manualBookings: BookingItem[];
 
-  upsertBooking: (booking: BookingItem) => void;
+  upsertBooking: (booking: BookingItem, authoritative?: boolean) => void;
   updateBookingItem: (id: string, updates: Partial<BookingItem>) => void;
   updateStatus: (id: string, status: BookingStatus) => void;
   cancelBooking: (id: string, reason?: string) => void;
@@ -130,6 +130,10 @@ type BookingContextType = {
   activeBookings: BookingItem[];
   resetBookings: () => void;
   refreshBookings: () => Promise<void>;
+  refreshBooking: (id: string, force?: boolean) => Promise<BookingItem | undefined>;
+  signalBooking: (id: string) => void;
+  watchBooking: (id: string) => () => void;
+  allowLegacyEvent: (id: string) => boolean;
 };
 
 const BookingContext = createContext<BookingContextType | null>(null);
@@ -141,12 +145,15 @@ const BookingContext = createContext<BookingContextType | null>(null);
 export function BookingProvider({ children }: { children: ReactNode }) {
   const [rawBookings, setRawBookings] = useState<BookingItem[]>([]);
   const [manualAssignments, setManualAssignments] = useState<Record<string, Partial<BookingItem>>>({});
-  const cacheLoadedRef = React.useRef(false);
+  const { accessToken, user } = useAuthContext();
+  const owner = accessToken && user?.isVerified ? user._id : undefined;
+  const [loadedOwner, setLoadedOwner] = useState<string>();
 
   const bookings = useMemo(() => {
+    if (!owner || loadedOwner !== owner) return [];
     return rawBookings.map(b => {
       const saved = manualAssignments[b._id];
-      if (saved) {
+      if (saved && !b.capacityCheckout) {
         return {
           ...b,
           ...saved,
@@ -163,9 +170,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
       }
       return b;
     });
-  }, [rawBookings, manualAssignments]);
-
-  const { accessToken, user } = useAuthContext();
+  }, [rawBookings, manualAssignments, loadedOwner, owner]);
 
   // Load manual assignments from AsyncStorage on mount / auth change
   useEffect(() => {
@@ -184,55 +189,28 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     }
   }, [accessToken]);
 
-  // Load cached bookings from AsyncStorage on mount / auth change
   useEffect(() => {
-    const loadCachedBookings = async () => {
-      try {
-        const stored = await AsyncStorage.getItem("gg_cached_bookings");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) {
-            setRawBookings(parsed);
-          }
-        }
-      } catch (err) {
-        console.warn("Failed to load cached bookings from AsyncStorage:", err);
-      } finally {
-        cacheLoadedRef.current = true;
+    let live = true;
+    setRawBookings([]);
+    setLoadedOwner(undefined);
+    if (!owner) return;
+    void AsyncStorage.getItem("gg_cached_bookings_" + owner).then(stored => {
+      if (!live || !stored) return;
+      const cached: BookingItem[] = JSON.parse(stored);
+      if (Array.isArray(cached)) {
+        setRawBookings(previous => previous.length ? previous : cached);
       }
-    };
-    if (accessToken) {
-      loadCachedBookings();
-    } else {
-      cacheLoadedRef.current = true;
-    }
-  }, [accessToken]);
+    }).catch(() => {}).finally(() => {
+      if (live) setLoadedOwner(owner);
+    });
+    return () => { live = false; };
+  }, [owner]);
 
-  // Save bookings to AsyncStorage on changes
   useEffect(() => {
-    if (!cacheLoadedRef.current) return;
-
-    const saveCachedBookings = async () => {
-      try {
-        if (rawBookings.length > 0) {
-          await AsyncStorage.setItem("gg_cached_bookings", JSON.stringify(rawBookings));
-        } else if (accessToken) {
-          await AsyncStorage.removeItem("gg_cached_bookings");
-        }
-      } catch (err) {
-        console.warn("Failed to cache bookings in AsyncStorage:", err);
-      }
-    };
-    saveCachedBookings();
-  }, [rawBookings, accessToken]);
-
-  // Clear cache and raw bookings on logout
-  useEffect(() => {
-    if (!accessToken) {
-      setRawBookings([]);
-      AsyncStorage.removeItem("gg_cached_bookings").catch(() => {});
-    }
-  }, [accessToken]);
+    if (!owner || loadedOwner !== owner) return;
+    const legacy = rawBookings.filter(booking => !booking.capacityCheckout);
+    void AsyncStorage.setItem("gg_cached_bookings_" + owner, JSON.stringify(legacy)).catch(() => {});
+  }, [rawBookings, owner, loadedOwner]);
 
   // Sync manual assignments on rawBookings changes (without deleting saved assignments)
   useEffect(() => {
@@ -243,6 +221,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
         let changed = false;
 
         for (const b of rawBookings) {
+          if (b.capacityCheckout) continue;
           if (b.status === "completed" || b.status === "cancelled") {
             if (current[b._id]) {
               delete current[b._id];
@@ -303,7 +282,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
   }, [rawBookings]);
 
 
-  const upsertBooking = React.useCallback((booking: BookingItem) => {
+  const upsertBooking = React.useCallback((booking: BookingItem, authoritative = false) => {
     if (!booking || !booking._id) return;
     const targetId = String(booking._id);
     setRawBookings(prev => {
@@ -312,6 +291,10 @@ export function BookingProvider({ children }: { children: ReactNode }) {
       const exists = prev.find(b => String(b._id) === targetId);
 
       if (exists) {
+        if (booking.capacityCheckout && authoritative) {
+          return prev.map(b => b._id === targetId ? mergeCapacityDetails(b, booking) : b);
+        }
+        if (exists.capacityCheckout || booking.capacityCheckout) return prev;
         return prev.map(b => {
           if (String(b._id) !== targetId) return b;
 
@@ -352,6 +335,12 @@ export function BookingProvider({ children }: { children: ReactNode }) {
               booking.durationInMinutes !== undefined && booking.durationInMinutes !== 0
                 ? booking.durationInMinutes
                 : (b.durationInMinutes ?? booking.durationInMinutes),
+            status: authoritative && ["otp_verified", "in_progress"].includes(b.status) &&
+              !["completed", "cancelled", "otp_verified", "in_progress"].includes(booking.status) ? b.status : booking.status,
+            createdAt: booking.createdAt ?? b.createdAt,
+            isScheduled: booking.isScheduled || b.isScheduled,
+            serviceStartTime: booking.serviceStartTime ?? b.serviceStartTime,
+            providerCoordinates: booking.providerCoordinates ?? b.providerCoordinates,
             otp: booking.otp ?? b.otp,
             name: booking.name || b.name,
             phone: booking.phone || b.phone,
@@ -379,7 +368,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
       if (!bookingId) return;
       setRawBookings(prev =>
         prev.map(b =>
-          String(b._id) === String(bookingId)
+          String(b._id) === String(bookingId) && !b.capacityCheckout
             ? { ...b, pendingServiceProposal: proposal }
             : b
         )
@@ -397,7 +386,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
       if (!bookingId) return;
       setRawBookings(prev =>
         prev.map(b =>
-          String(b._id) === String(bookingId)
+          String(b._id) === String(bookingId) && !b.capacityCheckout
             ? {
               ...b,
               pendingServiceProposal: null,
@@ -417,61 +406,28 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  const fetchInitialBookings = React.useCallback(async () => {
-    const MAX_RETRIES = 3;
-    const RETRY_DELAY_MS = 5000; // 5s between retries (handles Render cold start)
-
-    for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
-      try {
-        const [active, scheduled] = await Promise.all([
-          BookingAPI.getActiveBookings(),
-          BookingAPI.getScheduledBookings()
-        ]);
-
-        const activeMapped = (active || []).map((b: any) => mapBookingToBookingItem(b));
-        const scheduledMapped = (scheduled || []).map((b: any) => mapBookingToBookingItem(b));
-
-        setRawBookings(previous => {
-          const tracked = new Map(previous.filter(item => item.capacityCheckout).map(item => [item._id, item.capacityCheckout]));
-          return [...activeMapped, ...scheduledMapped].map(item => {
-            const capacityCheckout = item.capacityCheckout || tracked.get(item._id);
-            return capacityCheckout ? { ...item, capacityCheckout } : item;
-          });
-        });
-        return; // ✅ Success — stop retrying
-      } catch (err: any) {
-        const isNetworkError =
-          !err?.response ||
-          err?.message === 'Network Error' ||
-          err?.code === 'ERR_NETWORK';
-
-        if (isNetworkError && attempt < MAX_RETRIES) {
-          console.warn(`Booking fetch failed (attempt ${attempt}/${MAX_RETRIES}), retrying in ${RETRY_DELAY_MS / 1000}s...`);
-          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+  const applyLists = React.useCallback((items: BookingItem[], complete: boolean) => {
+    setRawBookings(previous => {
+      const merged = new Map(previous.filter(item => !complete || item.capacityCheckout).map(item => [item._id, item]));
+      const existing = new Map(previous.map(item => [item._id, item]));
+      items.forEach(item => {
+        const current = existing.get(item._id);
+        if (current?.capacityCheckout) {
+          merged.set(item._id, { ...current, isScheduled: current.isScheduled || item.isScheduled,
+            createdAt: item.createdAt ?? current.createdAt,
+            dateLabel: item.dateLabel || current.dateLabel, timeLabel: item.timeLabel || current.timeLabel });
         } else {
-          console.warn("Booking fetch failed:", err);
-          return; // Give up after max retries or non-network error
+          const localProgress = current && ["otp_verified", "in_progress"].includes(current.status);
+          const status = localProgress && !["completed", "cancelled", "otp_verified", "in_progress"].includes(item.status)
+            ? current.status : item.status;
+          merged.set(item._id, { ...current, ...item, status, otp: item.otp ?? current?.otp });
         }
-      }
-    }
+      });
+      return [...merged.values()];
+    });
   }, []);
-
-  const refreshBookings = React.useCallback(async () => {
-    if (!accessToken || !user?.isVerified) return;
-    await fetchInitialBookings();
-  }, [accessToken, user, fetchInitialBookings]);
-
-  useEffect(() => {
-    // ⛔ Only fetch for fully verified users.
-    // A new user receives a tempToken BEFORE profile completion.
-    // Without this guard, the fetch fires with the tempToken, gets a 401,
-    // which triggers FORCE_LOGOUT and sends the user back to the slider.
-    if (!accessToken || !user?.isVerified) return;
-
-    setRawBookings([]); // 🔥 clear old user data first
-    fetchInitialBookings();
-  }, [accessToken, user, fetchInitialBookings]);
-
+  const { refreshBooking, refreshBookings, watchBooking, allowLegacyEvent, signalBooking } =
+    useBookingRecovery(owner, accessToken, upsertBooking, applyLists);
   /* ----------------------------- */
   /* SINGLE SOURCE OF TRUTH        */
   /* ----------------------------- */
@@ -483,6 +439,11 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     setRawBookings(prev =>
       prev.map(b => {
         if (String(b._id) !== targetId) return b;
+        if (b.capacityCheckout) {
+          return updates.isReviewed ? {
+            ...b, isReviewed: true, userRating: updates.userRating, userReview: updates.userReview,
+          } : b;
+        }
 
         const mergedExtraServices =
           updates.extraServices !== undefined
@@ -535,7 +496,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
 
   const resetBookings = () => {
     setRawBookings([]);
-    AsyncStorage.removeItem("gg_cached_bookings").catch(() => {});
+    if (owner) void AsyncStorage.removeItem("gg_cached_bookings_" + owner).catch(() => {});
   };
 
   /* ============================= */
@@ -575,6 +536,7 @@ export function BookingProvider({ children }: { children: ReactNode }) {
     () =>
       bookings.filter(
         b =>
+          (b.status === "manual_assign" && needsRecovery(b)) ||
           [
             "searching",
             "accepted",
@@ -633,6 +595,10 @@ export function BookingProvider({ children }: { children: ReactNode }) {
         activeBookings,
         resetBookings,
         refreshBookings,
+        refreshBooking,
+        watchBooking,
+        signalBooking,
+        allowLegacyEvent,
       }}
     >
       {children}

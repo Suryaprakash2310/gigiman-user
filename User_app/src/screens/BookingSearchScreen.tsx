@@ -16,10 +16,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
-import { socket } from "@/src/socket/socket";
+import { BookingAPI } from "@/src/api/booking.api";
 import { useTheme } from "@/src/theme/useTheme";
-import api from "../api/client";
-import { mapBookingToBookingItem } from "../utils/mapBooking";
 import CancellationModal from "@/src/components/CancellationModal";
 
 type Route = RouteProp<BookingParamList, "Searching">;
@@ -204,140 +202,53 @@ export default function BookingSearchScreen() {
   const route = useRoute<Route>();
   const navigation = useNavigation<any>();
   const { bookingId } = route.params;
-  const { upsertBooking, updateStatus, bookings, cancelBooking } = useBooking();
+  const { bookings, watchBooking, allowLegacyEvent, refreshBooking } = useBooking();
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const [searchMessage, setSearchMessage] = useState("Scanning nearby area...");
-  const redirectedRef = useRef(false);
+  const booking = bookings.find(item => item._id === bookingId);
+  const unpaid = ["pending", "unpaid"].includes(booking?.paymentStatus || "");
+  const searchMessage = unpaid ? "Waiting for payment..." : "Searching for a service provider?";
+  const redirectedRef = useRef<string | undefined>(undefined);
   const [cancelModalVisible, setCancelModalVisible] = useState(false);
 
 
 
 
-  /* 🔁 FETCH BOOKING */
-  useEffect(() => {
-    if (!bookingId) return;
-
-    const fetchBooking = async () => {
-      try {
-        const res = await api.get(`/booking/${bookingId}`);
-        if (res.data?.booking) {
-          const mapped = mapBookingToBookingItem(res.data.booking);
-          upsertBooking(mapped);
-
-          const isOnlineUnpaid = (mapped.paymentStatus === 'pending' || mapped.paymentStatus === 'unpaid');
-          if (isOnlineUnpaid) {
-            setSearchMessage("Waiting for payment...");
-          }
-        }
-      } catch {
-        console.log("Waiting for booking to be assigned...");
-      }
-    };
-
-    fetchBooking();
-  }, [bookingId]);
-
+  useEffect(() => watchBooking(bookingId), [bookingId, watchBooking]);
 
   useEffect(() => {
-    if (redirectedRef.current) return;
-    const booking = bookings.find(b => String(b._id) === String(bookingId));
-    if (!booking) return;
-
-    const isOnlineUnpaid = (booking.paymentStatus === 'pending' || booking.paymentStatus === 'unpaid');
-    if (isOnlineUnpaid) {
-      setSearchMessage("Waiting for payment...");
-      return;
-    }
-
-    if (
-      [
-        "accepted",
-        "assigned",
-        "provider_started_trip",
-        "provider_on_the_way",
-        "provider_arrived",
-        "otp",
-        "otp_verified",
-        "in_progress",
-      ].includes(booking.status)
-    ) {
-      redirectedRef.current = true;
+    if (!booking || redirectedRef.current === bookingId || !navigation.isFocused()) return;
+    const assigned = ["accepted", "assigned", "provider_started_trip", "provider_on_the_way",
+      "provider_arrived", "otp", "otp_verified", "in_progress", "completed"].includes(booking.status);
+    if (booking.capacityCheckout || (!unpaid && assigned)) {
+      redirectedRef.current = bookingId;
       navigation.replace("BookingDetails", { bookingId });
-    } else if (booking.assignmentStatus === "FAILED" || booking.status === "manual_assign") {
-      redirectedRef.current = true;
+    } else if (!unpaid && (booking.assignmentStatus === "FAILED" || booking.status === "manual_assign")) {
+      redirectedRef.current = bookingId;
       navigation.replace("BookingsMain", { activeTab: "manualAssignment" });
     }
-
-  }, [bookings, bookingId, navigation]);
-
-  /* 🔌 SOCKET */
-  useEffect(() => {
-
-
-    const onNoProvider = () => {
-      Alert.alert("No technicians available");
-      //navigation.goBack();
-    };
-
-    const onAccepted = (data: any) => {
-
-      const booking = data.booking;
-      const otp = data.otp;
-
-      if (!booking) return;
-
-      const mapped = mapBookingToBookingItem(booking, otp);
-
-      upsertBooking(mapped);
-
-      navigation.replace("BookingDetails", {
-        bookingId: booking._id,
-      });
-    };
-
-    //socket.on("servicer-accepted", onAccepted);
-    //socket.on("no-servicer-available", onNoProvider);
-
-    return () => {
-      //socket.off("servicer-accepted", onAccepted);
-      //socket.off("no-servicer-available", onNoProvider);
-    };
-  }, [bookingId, navigation]);
-
-
-
-  useEffect(() => {
-    const onOtpGenerated = ({ bookingId, otp }: any) => {
-      if (redirectedRef.current) return;
-
-      // Only update status & OTP — don't overwrite existing booking data
-      // (serviceCategoryName, address, name, etc. from servicer-accepted)
-      updateStatus(bookingId, "otp");
-      upsertBooking({
-        _id: bookingId,
-        status: "otp",
-        otp: String(otp),
-      } as any);
-
-      redirectedRef.current = true;
-      navigation.replace("BookingDetails", { bookingId });
-    };
-
-    socket.on("otp-generated", onOtpGenerated);
-
-    return () => {
-      socket.off("otp-generated", onOtpGenerated);
-    };
-  }, []);
-
-  const handleCancelConfirm = (reason: string) => {
-    socket.emit("user-cancel-booking", { bookingId, cancelReason: reason });
-    cancelBooking(bookingId, reason);
+  }, [booking, bookingId, navigation, unpaid]);
+  const cancelInFlight = useRef(false);
+  const handleCancelConfirm = async (reason: string) => {
+    if (cancelInFlight.current) return;
     setCancelModalVisible(false);
-    navigation.navigate("BookingsMain", { activeTab: "history" });
+    if (!allowLegacyEvent(bookingId)) {
+      navigation.replace("BookingDetails", { bookingId });
+      return;
+    }
+    cancelInFlight.current = true;
+    try {
+      await BookingAPI.cancelBooking(bookingId, reason);
+    } catch {
+      Alert.alert("Cancellation status", "Check booking details for the latest cancellation and refund status.");
+    } finally {
+      const current = await refreshBooking(bookingId, true);
+      cancelInFlight.current = false;
+      if (current?.status === "cancelled" && navigation.isFocused()) {
+        navigation.replace("BookingsMain", { activeTab: "history" });
+      }
+    }
   };
-
   const handleShowInfo = () => {
     Alert.alert(
       "Search Options",
@@ -374,23 +285,6 @@ export default function BookingSearchScreen() {
     );
   };
 
-
-
-  /* ⏳ ANIMATION */
-  useEffect(() => {
-    const messages = [
-      "Scanning nearby area...",
-      "Locating best experts...",
-      "Checking availability...",
-      "Matching your requirements..."
-    ];
-    let i = 0;
-    const interval = setInterval(() => {
-      i = (i + 1) % messages.length;
-      setSearchMessage(messages[i]);
-    }, 2500);
-    return () => clearInterval(interval);
-  }, []);
 
 
   return (

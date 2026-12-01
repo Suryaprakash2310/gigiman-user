@@ -3,6 +3,7 @@ import { useAuthContext } from '@/src/context/AuthContext';
 import { useActiveBookingScreen } from '@/src/features/homeHelper/useAvailability';
 import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
 import { checkoutStatus } from '@/src/features/homeHelper/contract';
+import { checkoutBookingTab, confirmedCheckout, takeConfirmedCheckout } from '@/src/features/homeHelper/checkout';
 import AppText from "@/src/components/ui/AppText";
 import { BookingItem, useBooking } from "@/src/context/BookingContext";
 import { mapBookingToBookingItem } from "../utils/mapBooking";
@@ -37,7 +38,7 @@ export default function BookingScreen() {
   const styles = createStyles(theme);
   const navigation = useNavigation<any>();
   const route = useRoute<BookingRouteProp>();
-  const { ongoing, upcoming, manualBookings } = useBooking();
+  const { ongoing, upcoming, manualBookings, bookings, upsertBooking, refreshBooking, refreshBookings } = useBooking();
   const { plans, fetchPlans } = useRecurringStore();
   const insets = useSafeAreaInsets();
   const { user, accessToken } = useAuthContext();
@@ -61,7 +62,28 @@ export default function BookingScreen() {
     } else if (upcoming.length > 0) {
       setActiveTab("upcoming");
     }
-  }, [route.params?.activeTab]);
+  }, [route.params?.activeTab, route.params?.checkoutBookingId]);
+
+  const confirmed = confirmedCheckout(checkout.attempt, checkout.booking);
+  const acknowledged = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!active) {
+      acknowledged.current = undefined;
+      return;
+    }
+    if (checkout.busy) return;
+    const paid = takeConfirmedCheckout(acknowledged, checkout.attempt, confirmed);
+    if (!paid) return;
+    const item = mapBookingToBookingItem(paid);
+    upsertBooking(item, true);
+    setActiveTab(checkoutBookingTab(item.status));
+    if (route.params?.checkoutBookingId !== item._id) {
+      void refreshBooking(item._id, true);
+      void refreshBookings();
+    }
+    void checkout.run('acknowledge');
+  }, [active, checkout.busy, checkout.attempt, checkout.run, confirmed, route.params?.checkoutBookingId,
+    upsertBooking, refreshBooking, refreshBookings]);
 
   // Auto-switch tabs if a manual booking gets assigned
   useEffect(() => {
@@ -113,10 +135,15 @@ export default function BookingScreen() {
   }, [activeTab, fetchPlans]);
 
   // Get data for current tab
+  const recoveredHistory = bookings.filter(booking => booking.capacityCheckout &&
+    ['cancelled', 'completed'].includes(booking.status));
+  const recoveredHistoryIds = new Set(recoveredHistory.map(item => item._id));
+  const history = [...recoveredHistory, ...historyBookings.filter(item => !recoveredHistoryIds.has(item._id))];
+
   const getTabData = (): any[] => {
     let rawData: any[] = [];
     if (activeTab === "history") {
-      rawData = historyBookings;
+      rawData = history;
     } else if (activeTab === "recurring") {
       rawData = plans.filter(p => p.status !== "cancelled");
     } else if (activeTab === "manualAssignment") {
@@ -241,7 +268,20 @@ export default function BookingScreen() {
         />
       </View>
 
-      {(checkout.attempt || checkout.error) && (
+      {confirmed && checkout.error && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={{ marginHorizontal: 16, marginBottom: 8, padding: 12, backgroundColor: theme.colors.surface }}
+          onPress={() => {
+            if (checkout.attempt?.cartLineId) navigation.navigate('ServiceTab', { screen: 'CartScreen' });
+            else void checkout.run('acknowledge');
+          }}
+        >
+          <AppText weight="bold">{checkout.attempt?.cartLineId ? 'Open cart' : 'Check checkout status'}</AppText>
+          <AppText size="caption" color="textMuted">{checkout.error}</AppText>
+        </TouchableOpacity>
+      )}
+      {!confirmed && (checkout.attempt || checkout.error) && (
         <TouchableOpacity
           accessibilityRole="button"
           style={{ marginHorizontal: 16, marginBottom: 8, padding: 12, backgroundColor: theme.colors.surface }}
@@ -251,7 +291,7 @@ export default function BookingScreen() {
         >
           <AppText weight="bold">Home Helper checkout</AppText>
           <AppText color="textMuted" size="caption">
-            {checkoutStatus(checkout.booking?.capacityCheckout, Boolean(checkout.attempt?.evidence))}
+            {checkoutStatus(checkout.booking?.capacityCheckout, Boolean(checkout.attempt?.evidence), checkout.booking?.assignmentStatus)}
           </AppText>
         </TouchableOpacity>
       )}
@@ -270,7 +310,7 @@ export default function BookingScreen() {
             tab.key === "recurring"
               ? plans.filter(p => p.status !== "cancelled").length
               : tab.key === "history"
-                ? historyBookings.length
+                ? history.length
                 : tab.key === "manualAssignment"
                   ? (manualBookings?.length || 0)
                   : rawData.filter(

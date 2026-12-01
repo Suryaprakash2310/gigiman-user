@@ -1,6 +1,6 @@
 // src/screens/recurring/ChooseService.tsx
 import React, { useState, useEffect } from 'react';
-import { StyleSheet, View, ScrollView, StatusBar, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { StyleSheet, View, ScrollView, StatusBar, TouchableOpacity, ActivityIndicator, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useNavigation, useRoute } from '@react-navigation/native';
@@ -60,8 +60,22 @@ export default function ChooseService() {
     }
   }, [editPlanId, draft.service]);
 
-  const handleContinue = () => {
+  const handleContinue = async () => {
     if (!selectedService) return;
+    if (/^[a-f\d]{24}$/i.test(selectedService.id)) {
+      try {
+        const route = await ServiceAPI.getServiceCategoryByIdAPI(selectedService.id);
+        if (route?.bookingFlow !== 'legacy') {
+          Alert.alert('Recurring booking unavailable', 'Choose Book Now or Schedule Later for Home Helper.');
+          return;
+        }
+      } catch (error) {
+        if ((error as { response?: { status?: number } })?.response?.status !== 404) {
+          Alert.alert('Recurring booking unavailable', 'Could not check booking options. Please try again.');
+          return;
+        }
+      }
+    }
     updateDraft({ service: selectedService });
     navigation.navigate('RecurringBooking', { editPlanId, serviceData: selectedService });
   };

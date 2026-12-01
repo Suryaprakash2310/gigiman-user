@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Attempt, CartSelectionChanged, CheckoutBooking, CheckoutSelection, Order, reconcileCheckout, reserveCheckout } from './checkout';
 import { cancelCheckout, cartPackageStillPresent, checkoutTransport, createOrder } from './api';
-import { canPay, checkoutInputError, isResolved, PaymentEvidence, staleSlotResponse, v2CheckoutDisabled } from './contract';
+import { canPay, checkoutInputError, isResolved, PaymentEvidence, staleSlotResponse, homeHelperCheckoutUnavailable } from './contract';
 
 const locks = new Map<string, Promise<void>>();
 
@@ -59,7 +59,8 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
         setSnapshot({ owner });
         return;
       }
-      booking = await reconcileCheckout(transport, attempt);
+      booking = await reconcileCheckout(transport, attempt, action === 'verify' ? evidence : undefined,
+        () => session.current === owner);
       if (session.current !== owner) return;
       if (action === 'acknowledge' && isResolved(booking.capacityCheckout)) {
         if (attempt.cartLineId && booking.capacityCheckout.paymentState === 'CONFIRMED' &&
@@ -79,7 +80,7 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
         booking = await transport.details(attempt.bookingId);
       }
       if ((action === 'pay' || (action === 'start' && !hadAttempt)) &&
-        canPay(booking.capacityCheckout) && !attempt.evidence) {
+        canPay(booking.capacityCheckout) && !['paid', 'completed'].includes(booking.paymentStatus || '') && !attempt.evidence) {
         const order = await createOrder(attempt.bookingId, token);
         if (attempt.orderId && attempt.orderId !== order.orderId) throw new Error('Payment order has changed');
         attempt = { ...attempt, orderId: order.orderId, orderAmountPaise: order.amount };
@@ -91,19 +92,26 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
       setSnapshot({ owner, attempt, booking });
     } catch (error) {
       if (session.current !== owner) return;
+      if (attempt?.bookingId && ['start', 'pay', 'cancel'].includes(action)) {
+        const id = attempt.bookingId;
+        booking = await transport.details(id).catch(() => booking);
+        if (session.current !== owner) return;
+      }
       const stale = staleSlotResponse(error);
       if (stale) refreshSlots();
       let storageReadable = true;
       const saved = await transport.read().catch(() => { storageReadable = false; return attempt; });
-      setSnapshot({
-        owner, attempt: saved, booking, storageBlocked: !storageReadable,
-        error: v2CheckoutDisabled(error) ? 'Home Helper checkout is temporarily unavailable. Your attempt is saved. Check status again before starting another booking.' :
+      setSnapshot(previous => ({
+        owner, attempt: saved, storageBlocked: !storageReadable,
+        booking: booking ?? (previous?.owner === owner && previous.booking?._id === saved?.bookingId ? previous.booking : undefined),
+        error: homeHelperCheckoutUnavailable(error) ? 'Home Helper checkout is temporarily unavailable. Check status again before starting another booking.' :
           stale ? 'This time is no longer available. Select another time.' :
           !saved && checkoutInputError(error) ? checkoutInputError(error) :
           error instanceof CartSelectionChanged ? (saved ? 'Restore the original Home Helper package in your cart to recover this checkout.' : error.message) :
+          (error as { code?: string })?.code === 'ERR_NETWORK' ? 'Check your internet connection, then check checkout status before trying again.' :
           storageReadable ? 'We could not confirm checkout status. Check again before starting another booking.' :
           'We could not read your saved checkout. Check again before starting another booking.',
-      });
+      }));
     } finally {
       locks.delete(owner);
       unlock();

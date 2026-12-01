@@ -33,12 +33,8 @@ export function regionSlug(value?: string) {
   return region === 'all' ? '' : region;
 }
 
-export function isHomeHelperPackage(name?: string, duration?: number, domain?: string) {
-  const configuredDomain = process.env.EXPO_PUBLIC_HOME_HELPER_DOMAIN_ID;
-  return [60, 120, 180].includes(Number(duration)) && (
-    /\bhome[\s-]*helpers?\b/i.test(name || '') ||
-    Boolean(configuredDomain && domain?.toLowerCase() === configuredDomain.toLowerCase())
-  );
+export function bookingFlow(value: unknown) {
+  return value === 'home_helper_v2' || value === 'legacy' ? value : undefined;
 }
 
 export type AvailabilityQuery = {
@@ -54,12 +50,17 @@ export function selectedAvailableSlot(slots: Slot[], start?: string) {
   return slots.find(slot => slot.serviceStartsAt === start && slot.availableCount > 0);
 }
 
-export function disabledResponse(error: unknown) {
-  const response = (error as ApiError)?.response;
-  return response?.status === 404 && response.data?.message === 'Home Helper capacity is disabled';
+export function availabilityError(error: unknown) {
+  return (error as { code?: string })?.code === 'ERR_NETWORK'
+    ? 'Check your internet connection and try again.'
+    : 'Availability is temporarily unavailable. Please try again.';
 }
 
 type ApiError = { response?: { status: number; data?: { message?: string; code?: string } } };
+
+export function homeHelperCheckoutUnavailable(error: unknown) {
+  return (error as ApiError)?.response?.data?.code === 'HOME_HELPER_UNAVAILABLE' || v2CheckoutDisabled(error);
+}
 
 export function v2CheckoutDisabled(error: unknown) {
   const response = (error as ApiError)?.response;
@@ -70,7 +71,8 @@ export function staleSlotResponse(error: unknown) {
   const response = (error as ApiError)?.response;
   const message = response?.data?.message;
   return (response?.status === 409 && (
-    message === 'No available Home Helper capacity' || message === 'Provider eligibility changed'
+    message === 'No available Home Helper capacity' || message === 'Provider eligibility changed' ||
+    message === 'Home Helper operating hours changed or the selected time is outside opening hours'
   )) || (response?.status === 400 && ['Invalid start time or minimum notice', 'Service date is outside the booking window for this mode'].includes(message || ''));
 }
 
@@ -113,17 +115,28 @@ export function checkoutTerms(status?: CapacityStatus) {
   };
 }
 
-export function checkoutStatus(status?: CapacityStatus, hasEvidence = false) {
+export function checkoutStatus(status?: CapacityStatus, hasEvidence = false, assignmentStatus?: string) {
   if (status?.refundState === 'PROCESSED') return 'Refund processed';
   if (status?.refundState === 'FAILED_REVIEW') return 'Refund requires support review';
+  if (status?.paymentState === 'CAPTURED_UNALLOCATED' && status.refundState) {
+    return 'Payment received. No provider was assigned. Refund pending.';
+  }
   if (status?.refundState) return 'Refund pending';
   if (status?.cancellationState === 'REQUESTED') return 'Cancellation requested. Payment is being checked.';
   if (status?.cancellationState === 'CANCELLED') return 'Booking cancelled';
   switch (status?.paymentState) {
     case 'READY': return 'Checkout reserved. Payment pending.';
     case 'ORDERED': return hasEvidence ? 'Payment verification pending' : 'Payment pending. Check status before paying again.';
-    case 'CONFIRMED': return status.fulfillmentState === 'PENDING'
-      ? 'Payment confirmed. Provider assignment pending.' : 'Payment confirmed';
+    case 'CONFIRMED':
+      if (assignmentStatus === 'FAILED') return 'Payment confirmed. Support is reviewing your provider assignment.';
+      if (assignmentStatus === 'ASSIGNED') return 'Payment confirmed. Provider assigned.';
+      if (status.fulfillmentState === 'PENDING' || ['SCHEDULED', 'SEARCHING', 'OFFERED'].includes(assignmentStatus || '')) {
+        const startsAt = Date.parse(status.serviceStartsAt || '');
+        return Number.isFinite(startsAt) && startsAt < Date.now()
+          ? 'Payment confirmed. Provider assignment is taking longer than expected.'
+          : 'Payment confirmed. Provider assignment pending.';
+      }
+      return 'Payment confirmed';
     case 'ABANDONED': return 'Unpaid reservation released';
     case 'ORDER_CREATING':
     case 'ORDER_UNCERTAIN': return 'Payment verification pending';
@@ -134,6 +147,7 @@ export function checkoutStatus(status?: CapacityStatus, hasEvidence = false) {
 
 export function canPay(status?: CapacityStatus) {
   return !status?.cancellationState && !status?.refundState &&
+    (!status?.holdExpiresAt || Date.parse(status.holdExpiresAt) > Date.now()) &&
     (status?.paymentState === 'READY' || status?.paymentState === 'ORDERED');
 }
 

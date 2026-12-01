@@ -88,7 +88,7 @@ export const ServiceAPI = {
 
   getServiceCategoryByIdAPI: async (domainServiceId: string) => {
     const res = await api.get(
-      `/auth/service-list/${domainServiceId}`
+      `/auth/service-list/${domainServiceId}`, { inlineServerErrors: true }
     );
     return res.data;
   },

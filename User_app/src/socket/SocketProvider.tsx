@@ -27,13 +27,15 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       //console.log("✅ Socket connected:", socket.id);
     };
 
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     const onDisconnect = (reason: string) => {
       if (reason === "io server disconnect") {
         // the disconnection was initiated by the server, you need to reconnect manually
         socket.connect();
       } else if (reason === "transport close" || reason === "ping timeout") {
 
-        setTimeout(() => {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
           if (!socket.connected) {
             socket.connect();
           }
@@ -50,6 +52,7 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
     socket.on("connect_error", onError);
 
     return () => {
+      clearTimeout(reconnectTimer);
       socket.off("connect", onConnect);
       socket.off("disconnect", onDisconnect);
       socket.off("connect_error", onError);

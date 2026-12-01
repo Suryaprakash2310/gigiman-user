@@ -5,11 +5,13 @@ import { ActivityIndicator, TouchableOpacity, View } from 'react-native';
 import { Attempt, CheckoutBooking } from './checkout';
 import { canPay, CapacityStatus, checkoutStatus, checkoutTerms, isResolved } from './contract';
 
-export function CheckoutStatusText({ status, hasEvidence }: { status: CapacityStatus; hasEvidence?: boolean }) {
+export function CheckoutStatusText({ status, hasEvidence, assignmentStatus }: {
+  status: CapacityStatus; hasEvidence?: boolean; assignmentStatus?: string;
+}) {
   const deadline = status.holdExpiresAt && new Date(status.holdExpiresAt);
   return (
     <>
-      <AppText size="body" weight="bold">{checkoutStatus(status, hasEvidence)}</AppText>
+      <AppText size="body" weight="bold">{checkoutStatus(status, hasEvidence, assignmentStatus)}</AppText>
       {canPay(status) && deadline && Number.isFinite(+deadline) && (
         <AppText size="caption" color="textMuted">
           Checkout deadline {deadline.toLocaleString('en-IN', {
@@ -59,7 +61,7 @@ export function CheckoutPanel({
       margin: 16, padding: 12, gap: 6, borderWidth: 1, borderColor: theme.colors.border,
       borderRadius: theme.radius.md, backgroundColor: theme.colors.surface,
     }}>
-      {status ? <CheckoutStatusText status={status} hasEvidence={Boolean(attempt?.evidence)} /> : (
+      {status ? <CheckoutStatusText status={status} hasEvidence={Boolean(attempt?.evidence)} assignmentStatus={booking?.assignmentStatus} /> : (
         <AppText weight="bold">{attempt ? 'Checking your saved checkout' : busy || error ? 'Checkout recovery' : 'No saved checkout'}</AppText>
       )}
       {booking?.bookingCode && <AppText>{booking.bookingCode}</AppText>}
@@ -67,7 +69,8 @@ export function CheckoutPanel({
       {error && <AppText size="caption" color="textMuted">{error}</AppText>}
       {busy && <ActivityIndicator color={theme.colors.primary} />}
       {action('Check status', onRefresh)}
-      {!error && canPay(status) && !attempt?.evidence && action('Continue payment', onPay)}
+      {!error && canPay(status) && !attempt?.evidence &&
+        !['paid', 'completed'].includes(booking?.paymentStatus || '') && action('Continue payment', onPay)}
       {booking && action('View booking', () => onDetails(booking))}
       {booking && status && !status.cancellationState && !status.refundState &&
         status.paymentState !== 'ABANDONED' && status.paymentState !== 'CAPTURED_UNALLOCATED' &&

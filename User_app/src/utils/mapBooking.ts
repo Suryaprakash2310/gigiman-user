@@ -351,7 +351,8 @@ export function mapBookingToBookingItem(
     status: normalizeStatus(booking),
     ...(booking.capacityCheckout && { capacityCheckout: booking.capacityCheckout }),
 
-    otp: rawOtp != null ? String(rawOtp) : undefined,
+    otp: booking.capacityCheckout ? (booking.otp != null ? String(booking.otp) : undefined) :
+      (rawOtp != null ? String(rawOtp) : undefined),
 
     name: techName ? String(techName) : undefined,
     rating: techRating != null ? Number(techRating) : undefined,
@@ -391,7 +392,7 @@ export function mapBookingToBookingItem(
     extraServices: rawExtraServices,
 
     isScheduled: Boolean(booking.isScheduled),
-    scheduleDateTime: booking.scheduledAt ?? booking.scheduleDateTime,
+    scheduleDateTime: booking.capacityCheckout?.serviceStartsAt ?? booking.scheduledAt ?? booking.scheduleDateTime,
     createdAt: booking.createdAt,
     durationInMinutes: (() => {
       if (booking.durationInMinutes != null && Number(booking.durationInMinutes) > 0) {
@@ -413,10 +414,11 @@ export function mapBookingToBookingItem(
       booking.startedAt ||
       booking.serviceStartedAt ||
       booking.jobStartedAt ||
+      booking.timerDetails?.startTime ||
       booking.timer?.startTime ||
       booking.serviceTimer?.startTime ||
       booking.timerStatus?.startTime,
-    serviceTimer: booking.serviceTimer || booking.timer || booking.timerStatus,
+    serviceTimer: booking.timerDetails || booking.serviceTimer || booking.timer || booking.timerStatus,
     paymentStatus: booking.paymentStatus ? String(booking.paymentStatus).toLowerCase() : undefined,
     assignmentStatus: booking.assignmentStatus
       ? String(booking.assignmentStatus).toUpperCase()

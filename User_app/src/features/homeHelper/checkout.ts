@@ -9,6 +9,7 @@ export type CheckoutRequest = {
   addressDetails?: Record<string, string>;
   couponCode?: string;
   serviceCategoryName?: string;
+  serviceCategoryId?: string;
   domainServiceId?: string;
   scheduleDateTime?: string;
   serviceStartsAt?: string;
@@ -35,7 +36,29 @@ export type CheckoutBooking = {
   advanceAmount?: number;
   serviceCategoryName: string;
   capacityCheckout: CapacityStatus;
+  assignmentStatus?: string;
+  paymentStatus?: string;
 };
+
+export function confirmedCheckout(attempt?: Attempt, booking?: CheckoutBooking) {
+  if (!booking || attempt?.bookingId !== booking._id) return;
+  const status = booking.capacityCheckout;
+  if (status.paymentState === 'CONFIRMED' && !status.cancellationState && !status.refundState) return booking;
+}
+
+export function takeConfirmedCheckout(handled: { current?: string }, attempt?: Attempt, booking?: CheckoutBooking) {
+  const confirmed = confirmedCheckout(attempt, booking);
+  if (!confirmed || handled.current === confirmed._id) return;
+  handled.current = confirmed._id;
+  return confirmed;
+}
+
+export function checkoutBookingTab(status: string) {
+  if (status === 'scheduled') return 'upcoming';
+  if (status === 'manual_assign') return 'manualAssignment';
+  if (status === 'completed' || status === 'cancelled') return 'history';
+  return 'ongoing';
+}
 
 export type Order = { keyId: string; orderId: string; amount: number; currency: 'INR' };
 
@@ -43,11 +66,12 @@ export const attemptStorageKey = (owner: string) => 'gg_home_helper_checkout_v1_
 
 export function checkoutRequest(
   input: Pick<CheckoutRequest, 'address' | 'coordinates' | 'addressTitle' | 'addressDetails' | 'couponCode'>,
-  mode: AvailabilityQuery['mode'], start: string, serviceCategoryName?: string, domainServiceId?: string,
+  mode: AvailabilityQuery['mode'], start: string, serviceCategoryName?: string, domainServiceId?: string, serviceCategoryId?: string,
 ): CheckoutRequest {
   return {
     ...input,
     ...(serviceCategoryName ? { serviceCategoryName } : { domainServiceId }),
+    ...(serviceCategoryId && { serviceCategoryId }),
     paymentType: 'FULL',
     ...(mode === 'instant' ? { serviceStartsAt: start } : { scheduleDateTime: start }),
   };
@@ -88,16 +112,23 @@ export async function reserveCheckout(
   return attempt;
 }
 
-export async function reconcileCheckout(transport: CheckoutTransport, attempt: Attempt) {
+export async function reconcileCheckout(
+  transport: CheckoutTransport, attempt: Attempt, submittedEvidence?: PaymentEvidence,
+  sessionActive = () => true,
+) {
   if (!attempt.bookingId) throw new Error('Reservation is still being checked');
-  let booking = await transport.details(attempt.bookingId);
-  if (attempt.evidence && ['ORDERED', 'ORDER_UNCERTAIN', 'ORDER_CREATING'].includes(booking.capacityCheckout.paymentState)) {
-    try {
-      await transport.verify(attempt.bookingId, attempt.evidence);
-    } catch {
-      // The response can be lost after verification. Only details establish the outcome.
-    }
-    booking = await transport.details(attempt.bookingId);
+  const id = attempt.bookingId;
+  if (!submittedEvidence) return transport.details(id);
+
+  const booking = await transport.details(id).catch(() => undefined);
+  if (!sessionActive()) throw new Error('Checkout session is unavailable');
+  if (booking && !['ORDERED', 'ORDER_UNCERTAIN', 'ORDER_CREATING'].includes(booking.capacityCheckout.paymentState)) {
+    return booking;
   }
-  return booking;
+  try {
+    await transport.verify(id, submittedEvidence);
+  } catch {
+    // Reconciliation can finish even if the verification response was lost.
+  }
+  return transport.details(id);
 }
