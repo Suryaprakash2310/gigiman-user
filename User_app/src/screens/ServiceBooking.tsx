@@ -32,6 +32,7 @@ import CalendarModal from '@/src/components/ui/CalendarModal';
 import DateTimePicker from '@react-native-community/datetimepicker';
 
 import { getAddressesAPI } from '@/src/api/auth';
+import { BookingAPI } from '@/src/api/booking.api';
 import { CouponAPI } from '@/src/api/coupon.api';
 import { ServiceAPI } from '@/src/api/service.api';
 import { useAuthContext } from '@/src/context/AuthContext';
@@ -98,7 +99,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const insets = useSafeAreaInsets();
   const safeTop = insets.top > 0 ? insets.top : (Platform.OS === 'android' ? (StatusBar.currentHeight || 28) : 20);
   const safeBottom = Math.max(insets.bottom, 12);
-  const { upsertBooking } = useBooking();
+  const { upsertBooking, cancelBooking, updateBookingItem } = useBooking();
   const convenienceFee = FEES.CONVENIENCE_FEE;
 
   const { cartItems, totalPrice: cartTotalPrice, clearCart, removeFromCart } = useCartContext();
@@ -177,6 +178,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const [paying, setPaying] = useState(false);
   const [paymentHtml, setPaymentHtml] = useState<string | null>(null);
   const [showWebViewModal, setShowWebViewModal] = useState(false);
+  const [showPaymentSummarySheet, setShowPaymentSummarySheet] = useState(false);
 
   const screenActive = useActiveBookingScreen();
   const [v2Day, setV2Day] = useState<string>();
@@ -527,9 +529,38 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         serverTotalOnly: true,
         paymentType: 'FULL',
       }));
+      setShowPaymentSummarySheet(false);
       setShowWebViewModal(true);
     } finally {
       v2Opening.current = false;
+    }
+  };
+
+  const cancelUnpaidBookingOnPaymentAbort = async (bookingId: string | null, reason: string) => {
+    if (!bookingId) return;
+    try {
+      const res = await BookingAPI.cancelBooking(bookingId, reason);
+      if (socket && socket.connected) {
+        socket.emit("user-cancel-booking", {
+          bookingId,
+          reason,
+          cancelReason: reason,
+        });
+      }
+      cancelBooking(bookingId, reason);
+      if (res?.booking) {
+        updateBookingItem(bookingId, mapBookingToBookingItem(res.booking));
+      }
+    } catch (err) {
+      console.warn("Payment abort booking cancel API error:", err);
+      if (socket && socket.connected) {
+        socket.emit("user-cancel-booking", {
+          bookingId,
+          reason,
+          cancelReason: reason,
+        });
+      }
+      cancelBooking(bookingId, reason);
     }
   };
 
@@ -548,14 +579,13 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           text: "Cancel Booking",
           style: "destructive",
           onPress: () => {
-            if (currentBookingId && socket && socket.connected) {
-              socket.emit("user-cancel-booking", {
-                bookingId: currentBookingId,
-                cancelReason: "Payment cancelled by user",
-              });
-            }
+            const bookingIdToCancel = currentBookingId;
             setShowWebViewModal(false);
             resetPaymentFields();
+            void cancelUnpaidBookingOnPaymentAbort(
+              bookingIdToCancel,
+              "Payment not completed (checkout closed by user)"
+            );
           }
         }
       ]
@@ -582,15 +612,23 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       const data = JSON.parse(event.nativeEvent.data);
 
       if (!data.success) {
-        Alert.alert("Payment Cancelled", data.reason === "dismissed" ? "Payment was cancelled by user" : "Payment failed");
-        if (currentBookingId && socket && socket.connected) {
-          socket.emit("user-cancel-booking", {
-            bookingId: currentBookingId,
-            cancelReason: "Payment cancelled by user",
-          });
-        }
+        const rawReason = typeof data.reason === "string" ? data.reason.trim() : "";
+        const isDismissed = rawReason === "dismissed";
+        const cancelReason = isDismissed
+          ? "Payment not completed (cancelled in Razorpay checkout)"
+          : rawReason
+            ? `Payment failed: ${rawReason}`
+            : "Payment not completed";
+        const bookingIdToCancel = currentBookingId;
+        Alert.alert(
+          "Payment Cancelled",
+          isDismissed
+            ? "Payment was cancelled before completion. Your booking has been cancelled."
+            : cancelReason
+        );
         setShowWebViewModal(false);
         resetPaymentFields();
+        await cancelUnpaidBookingOnPaymentAbort(bookingIdToCancel, cancelReason);
         return;
       }
 
@@ -752,6 +790,31 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       return;
     }
 
+      if (isV2) {
+        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const date = availability.date;
+        if (!packageId || !selectedStart || availability.state !== 'ready' ||
+          (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6))) {
+          clearV2Slot();
+          Alert.alert('Select a time', 'Choose an available Home Helper start time.');
+          return;
+        }
+        if (isCartCheckout && (filteredCartItems.length !== 1 || cartPackage?.quantity !== 1 || !cartPackage._id)) {
+          Alert.alert('Check your cart', 'Select exactly one Home Helper package at quantity one.');
+          return;
+        }
+        if (quantity !== 1 || (!isCartCheckout && !category.serviceCategoryName)) {
+          Alert.alert('Check booking details', 'Select one package and a valid service address.');
+          return;
+        }
+      }
+
+      setShowPaymentSummarySheet(true);
+    };
+
+  const handleConfirmAndPay = async () => {
+    if (booking || paying || checkout.busy || v2Opening.current || !category || !user?._id || !selectedAddress) return;
+
     try {
       setBooking(true);
 
@@ -898,6 +961,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       });
 
       setPaymentHtml(html);
+      setShowPaymentSummarySheet(false);
       setShowWebViewModal(true);
     } catch (err: any) {
       console.error('Booking error:', err);
@@ -1558,6 +1622,132 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
       {paymentModal}
 
+      {/* PAYMENT SUMMARY BOTTOM SHEET MODAL */}
+      <Modal
+        visible={showPaymentSummarySheet}
+        animationType="slide"
+        transparent={true}
+        onRequestClose={() => {
+          if (!booking && !paying) setShowPaymentSummarySheet(false);
+        }}
+      >
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity
+            style={styles.modalBackdrop}
+            activeOpacity={1}
+            onPress={() => {
+              if (!booking && !paying) setShowPaymentSummarySheet(false);
+            }}
+          />
+
+          <View style={[styles.modalSheet, { backgroundColor: theme.colors.surface, paddingBottom: Math.max(insets.bottom, 20) }]}>
+            <View style={[styles.modalHeader, { borderBottomColor: theme.colors.border }]}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <AppText weight="bold" style={[styles.modalHeaderTitle, { color: theme.colors.text }]}>
+                  Payment Summary
+                </AppText>
+                <AppText size="caption" color="textMuted" numberOfLines={1} style={{ marginTop: 2 }}>
+                  {isCartCheckout ? `Cart Checkout (${filteredCartItems.length} ${filteredCartItems.length === 1 ? 'item' : 'items'})` : category?.serviceCategoryName}
+                </AppText>
+              </View>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: theme.colors.background }]}
+                onPress={() => {
+                  if (!booking && !paying) setShowPaymentSummarySheet(false);
+                }}
+                disabled={booking || paying}
+              >
+                <Ionicons name="close" size={20} color={theme.colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            {(() => {
+              const netServiceAmount = Math.max(0, totalPrice - discountAmount);
+              const payableAmount = paymentType === 'ADVANCE'
+                ? Math.round(netServiceAmount * 0.18) + convenienceFee
+                : netServiceAmount + convenienceFee;
+              const remainingAmount = paymentType === 'ADVANCE'
+                ? Math.max(0, Math.round(netServiceAmount * 0.82))
+                : 0;
+
+              return (
+                <>
+                  <View style={[styles.paymentSummaryBox, { backgroundColor: theme.colors.background, borderColor: theme.colors.border }]}>
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" color="textMuted">
+                        {!isCartCheckout && quantity > 1 ? `Price Amount (×${quantity})` : 'Price Amount'}
+                      </AppText>
+                      <AppText size="body" weight="semibold" style={{ color: theme.colors.text }}>
+                        ₹{totalPrice}
+                      </AppText>
+                    </View>
+
+                    {discountAmount > 0 && (
+                      <View style={styles.paymentSheetBillRow}>
+                        <AppText size="body" style={{ color: '#16A34A' }}>
+                          Discount{appliedCoupon?.code ? ` (${appliedCoupon.code})` : ''}
+                        </AppText>
+                        <AppText size="body" weight="semibold" style={{ color: '#16A34A' }}>
+                          -₹{discountAmount}
+                        </AppText>
+                      </View>
+                    )}
+
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" color="textMuted">
+                        Convenience Fee
+                      </AppText>
+                      <AppText size="body" weight="semibold" style={{ color: theme.colors.text }}>
+                        ₹{convenienceFee}
+                      </AppText>
+                    </View>
+
+                    <View style={[styles.paymentSummaryDivider, { backgroundColor: theme.colors.border }]} />
+
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" weight="bold" style={{ color: theme.colors.text }}>
+                        {paymentType === 'ADVANCE' ? 'Advance to Pay (18% + Fee)' : 'Total Payable'}
+                      </AppText>
+                      <AppText size="h2" weight="bold" style={{ color: theme.colors.primary }}>
+                        ₹{payableAmount}
+                      </AppText>
+                    </View>
+
+                    {paymentType === 'ADVANCE' && (
+                      <View style={[styles.paymentSheetBillRow, { marginTop: 6 }]}>
+                        <AppText size="small" color="textMuted">
+                          Remaining Balance (after service)
+                        </AppText>
+                        <AppText size="small" weight="semibold" style={{ color: theme.colors.text }}>
+                          ₹{remainingAmount}
+                        </AppText>
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.paymentSecurityRow}>
+                    <Ionicons name="shield-checkmark-outline" size={16} color={theme.colors.textMuted} />
+                    <AppText size="caption" color="textMuted">
+                      Proceed to secure Razorpay checkout
+                    </AppText>
+                  </View>
+
+                  <AppButton
+                    title={(booking || paying) ? 'Opening Checkout...' : `Proceed to Pay ₹${payableAmount}`}
+                    onPress={handleConfirmAndPay}
+                    loading={booking || paying}
+                    disabled={booking || paying}
+                    variant="primary"
+                    style={styles.bookButton}
+                    textStyle={styles.bookButtonText}
+                  />
+                </>
+              );
+            })()}
+          </View>
+        </View>
+      </Modal>
+
       {/* ADDRESS SELECTION BOTTOM SHEET MODAL */}
       <Modal
         visible={showAddressModal}
@@ -2161,8 +2351,28 @@ const createStyles = (theme: any) =>
     paymentSheetBillRow: {
       flexDirection: 'row',
       justifyContent: 'space-between',
-      marginVertical: 4,
+      alignItems: 'center',
+      marginVertical: 5,
       width: '100%',
+    },
+    paymentSummaryBox: {
+      borderRadius: 14,
+      borderWidth: 1,
+      padding: 16,
+      marginTop: 16,
+      marginBottom: 12,
+    },
+    paymentSummaryDivider: {
+      height: 1,
+      width: '100%',
+      marginVertical: 10,
+    },
+    paymentSecurityRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      marginBottom: 14,
     },
     cancelConfirmOverlay: {
       flex: 1,

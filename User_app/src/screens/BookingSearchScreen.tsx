@@ -19,6 +19,7 @@ import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
 import { socket } from "@/src/socket/socket";
 import { useTheme } from "@/src/theme/useTheme";
 import api from "../api/client";
+import { BookingAPI } from "../api/booking.api";
 import { mapBookingToBookingItem } from "../utils/mapBooking";
 import CancellationModal from "@/src/components/CancellationModal";
 
@@ -331,10 +332,20 @@ export default function BookingSearchScreen() {
     };
   }, []);
 
-  const handleCancelConfirm = (reason: string) => {
-    socket.emit("user-cancel-booking", { bookingId, cancelReason: reason });
-    cancelBooking(bookingId, reason);
+  const handleCancelConfirm = async (reason: string) => {
     setCancelModalVisible(false);
+    try {
+      const res = await BookingAPI.cancelBooking(bookingId, reason);
+      if (res?.booking) {
+        upsertBooking(mapBookingToBookingItem(res.booking));
+      }
+    } catch (err) {
+      console.warn("Search cancel booking API error:", err);
+    }
+    if (socket && socket.connected) {
+      socket.emit("user-cancel-booking", { bookingId, reason, cancelReason: reason });
+    }
+    cancelBooking(bookingId, reason);
     navigation.navigate("BookingsMain", { activeTab: "history" });
   };
 

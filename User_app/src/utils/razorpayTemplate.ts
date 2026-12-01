@@ -56,8 +56,8 @@ export const razorpayHTML = `
       * { box-sizing: border-box; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        background-color: #f8fafc;
-        color: #0f172a;
+        background-color: #f9fafb;
+        color: #0a0a0a;
         margin: 0;
         padding: 20px;
         min-height: 100vh;
@@ -72,29 +72,30 @@ export const razorpayHTML = `
         padding: 24px;
         max-width: 420px;
         width: 100%;
-        border: 1px solid #e2e8f0;
-        box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.08), 0 8px 10px -6px rgba(0, 0, 0, 0.01);
+        border: 1px solid #e5e7eb;
+        box-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.12), 0 6px 12px -6px rgba(0, 0, 0, 0.06);
       }
       .header-badge {
         display: inline-flex;
         align-items: center;
         background: #ecfdf5;
         color: #059669;
+        border: 1px solid #a7f3d0;
         font-size: 12px;
         font-weight: 700;
         padding: 4px 10px;
         border-radius: 20px;
         margin-bottom: 12px;
       }
-      h2 { color: #0f172a; margin: 0 0 4px 0; font-size: 20px; }
-      .service-title { color: #64748b; font-size: 14px; margin-bottom: 20px; }
+      h2 { color: #0a0a0a; margin: 0 0 4px 0; font-size: 20px; }
+      .service-title { color: #525252; font-size: 14px; margin-bottom: 20px; }
       
       .breakdown-box {
-        background: #f8fafc;
+        background: #f9fafb;
         border-radius: 12px;
         padding: 16px;
         margin-bottom: 20px;
-        border: 1px solid #e2e8f0;
+        border: 1px solid #e5e7eb;
       }
       .breakdown-row {
         display: flex;
@@ -102,7 +103,7 @@ export const razorpayHTML = `
         align-items: center;
         margin-bottom: 10px;
         font-size: 14px;
-        color: #475569;
+        color: #404040;
       }
       .breakdown-row.discount {
         color: #16a34a;
@@ -110,24 +111,24 @@ export const razorpayHTML = `
       }
       .divider {
         height: 1px;
-        background: #e2e8f0;
+        background: #e5e7eb;
         margin: 12px 0;
       }
       .breakdown-row.total {
         margin-bottom: 0;
         font-size: 15px;
         font-weight: 700;
-        color: #0f172a;
+        color: #0a0a0a;
       }
       .total-amount {
-        color: #f97316;
+        color: #059669;
         font-size: 20px;
         font-weight: 800;
       }
       
       button {
-        background-color: #f97316;
-        color: white;
+        background-color: #059669;
+        color: #ffffff;
         border: none;
         padding: 14px 24px;
         font-size: 16px;
@@ -136,12 +137,12 @@ export const razorpayHTML = `
         cursor: pointer;
         width: 100%;
         transition: background-color 0.2s;
-        box-shadow: 0 4px 6px -1px rgba(249, 115, 22, 0.2);
+        box-shadow: 0 4px 10px -2px rgba(5, 150, 105, 0.28);
       }
-      button:hover { background-color: #ea580c; }
+      button:hover { background-color: #047857; }
       .loader {
-        border: 3px solid #e2e8f0;
-        border-top: 3px solid #f97316;
+        border: 3px solid #e5e7eb;
+        border-top: 3px solid #059669;
         border-radius: 50%;
         width: 28px;
         height: 28px;
@@ -156,7 +157,7 @@ export const razorpayHTML = `
       .security-note {
         margin-top: 16px;
         font-size: 12px;
-        color: #94a3b8;
+        color: #737373;
         text-align: center;
       }
     </style>
@@ -252,7 +253,7 @@ export const razorpayHTML = `
           }
         },
         theme: {
-          color: "#f97316"
+          color: "#059669"
         }
       };
 

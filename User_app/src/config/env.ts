@@ -1,4 +1,4 @@
-const backendOrigin = __DEV__ ? 'http://127.0.0.1:5000' : 'http://10.20.111.153:5000';
+const backendOrigin = __DEV__ ? 'http://10.191.6.29:5000' : 'http://10.97.232.29:5000';
 
 export const API_BASE_URL =
   process.env.EXPO_PUBLIC_API_BASE_URL || process.env.API_BASE_URL || `${backendOrigin}/api`;
