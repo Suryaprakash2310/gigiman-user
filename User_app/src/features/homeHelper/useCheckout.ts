@@ -92,6 +92,13 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
       setSnapshot({ owner, attempt, booking });
     } catch (error) {
       if (session.current !== owner) return;
+      const statusCode = (error as { response?: { status?: number } })?.response?.status;
+      if (statusCode === 404 && attempt?.bookingId && !attempt?.evidence) {
+        await transport.clear().catch(() => {});
+        if (session.current !== owner) return;
+        setSnapshot({ owner });
+        return;
+      }
       if (attempt?.bookingId && ['start', 'pay', 'cancel'].includes(action)) {
         const id = attempt.bookingId;
         booking = await transport.details(id).catch(() => booking);

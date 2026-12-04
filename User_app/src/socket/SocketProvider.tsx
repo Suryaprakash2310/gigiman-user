@@ -44,7 +44,9 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
     };
 
     const onError = (err: any) => {
-      console.log("⚠️ Socket error:", err.message);
+      const onError = (err: any) => {
+  console.log("⚠️ Socket error:", err.message, err.description, err.context);
+};
     };
 
     socket.on("connect", onConnect);
