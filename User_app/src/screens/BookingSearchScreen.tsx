@@ -13,15 +13,12 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BookingAPI } from "@/src/api/booking.api";
+import CancellationModal from "@/src/components/CancellationModal";
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
-import { BookingAPI } from "@/src/api/booking.api";
 import { useTheme } from "@/src/theme/useTheme";
-import api from "../api/client";
-import { BookingAPI } from "../api/booking.api";
-import { mapBookingToBookingItem } from "../utils/mapBooking";
-import CancellationModal from "@/src/components/CancellationModal";
 
 type Route = RouteProp<BookingParamList, "Searching">;
 
@@ -234,32 +231,19 @@ export default function BookingSearchScreen() {
   const cancelInFlight = useRef(false);
   const handleCancelConfirm = async (reason: string) => {
     if (cancelInFlight.current) return;
+
+    cancelInFlight.current = true;
     setCancelModalVisible(false);
-    if (!allowLegacyEvent(bookingId)) {
-      navigation.replace("BookingDetails", { bookingId });
-    };
 
-    socket.on("otp-generated", onOtpGenerated);
-
-    return () => {
-      socket.off("otp-generated", onOtpGenerated);
-    };
-  }, []);
-
-  const handleCancelConfirm = async (reason: string) => {
-    setCancelModalVisible(false);
     try {
-      const res = await BookingAPI.cancelBooking(bookingId, reason);
-      if (res?.booking) {
-        upsertBooking(mapBookingToBookingItem(res.booking));
-      }
+      await BookingAPI.cancelBooking(bookingId, reason);
+      await refreshBooking(bookingId);
     } catch (err) {
       console.warn("Search cancel booking API error:", err);
+    } finally {
+      cancelInFlight.current = false;
     }
-    if (socket && socket.connected) {
-      socket.emit("user-cancel-booking", { bookingId, reason, cancelReason: reason });
-    }
-    cancelBooking(bookingId, reason);
+
     navigation.navigate("BookingsMain", { activeTab: "history" });
   };
 

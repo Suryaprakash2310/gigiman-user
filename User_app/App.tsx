@@ -13,6 +13,7 @@ import { CartProvider } from './src/context/CartContext';
 import { SocketProvider } from './src/socket/SocketProvider';
 import { NotificationProvider } from './src/context/NotificationContext';
 import { AlertProvider } from './src/context/AlertContext';
+import UpdateRequired from './src/features/appUpdate/UpdateRequired';
 
 export default function App() {
   useEffect(() => {
@@ -70,6 +71,7 @@ export default function App() {
                   <NotificationProvider>
                     <AlertProvider>
                       <RootNavigation />
+                      <UpdateRequired />
                       <StatusBar style="auto" />
                     </AlertProvider>
                   </NotificationProvider>

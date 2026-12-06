@@ -498,6 +498,34 @@ test('a lost cancellation response recovers pending refund without repeating the
   assert.equal(contract.checkoutStatus(render().booking.capacityCheckout), 'Refund processed');
 });
 
+test('an update requirement blocks a new checkout while preserving a stored checkout replay', async () => {
+  const runtime = hooks();
+  let reserves = 0;
+  let orders = 0;
+  const { transport } = backend({
+    reserve: async () => { reserves++; return 'booking-1'; },
+    details: async () => booked('CONFIRMED'),
+  });
+  const { useHomeHelperCheckout } = loadMocked(feature + 'useCheckout', {
+    react: runtime.react,
+    './api': {
+      checkoutTransport: () => transport,
+      createOrder: async () => { orders++; },
+    },
+  });
+  const render = () => runtime.render(() => useHomeHelperCheckout('owner', 'token', false, () => {}, () => false));
+  await render().run('start', selection);
+  assert.equal(await transport.read(), undefined);
+  assert.equal(reserves, 0);
+  await transport.write({ ...selection, key: 'saved-key' });
+  await render().run('recover');
+  assert.equal(reserves, 1);
+  assert.equal((await transport.read()).key, 'saved-key');
+  assert.equal(render().booking.capacityCheckout.paymentState, 'CONFIRMED');
+  await render().run('pay');
+  assert.equal(orders, 0);
+});
+
 test('double taps reserve and launch once, recovery never launches, and duplicate evidence verifies once', async () => {
   const runtime = hooks();
   let reserveCount = 0;

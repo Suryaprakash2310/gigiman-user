@@ -4,6 +4,7 @@ import { cancelCheckout, cartPackageStillPresent, checkoutTransport, createOrder
 import { canPay, checkoutInputError, isResolved, PaymentEvidence, staleSlotResponse, homeHelperCheckoutUnavailable } from './contract';
 
 const locks = new Map<string, Promise<void>>();
+const allowCheckout = () => true;
 
 type Snapshot = {
   owner: string;
@@ -13,7 +14,10 @@ type Snapshot = {
   storageBlocked?: boolean;
 };
 
-export function useHomeHelperCheckout(owner: string | undefined, token: string | null | undefined, active: boolean, refreshSlots: () => void) {
+export function useHomeHelperCheckout(
+  owner: string | undefined, token: string | null | undefined, active: boolean, refreshSlots: () => void,
+  canStartCheckout = allowCheckout,
+) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [busyOwner, setBusyOwner] = useState<string>();
   const session = useRef(owner);
@@ -43,6 +47,7 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
       attempt = await transport.read();
       if (session.current !== owner) return;
       const hadAttempt = Boolean(attempt);
+      if (action === 'start' && !hadAttempt && !canStartCheckout()) return;
       if (action === 'verify') {
         if (!attempt || !evidence || attempt.orderId !== evidence.razorpayOrderId || attempt.evidence) return;
         attempt = { ...attempt, evidence };
@@ -101,10 +106,13 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
       if (stale) refreshSlots();
       let storageReadable = true;
       const saved = await transport.read().catch(() => { storageReadable = false; return attempt; });
+      const unavailableMessage = storageReadable && saved
+        ? 'Home Helper checkout is temporarily unavailable. Your attempt is saved. Check status again before starting another booking.'
+        : 'Home Helper checkout is temporarily unavailable. Check status again before starting another booking.';
       setSnapshot(previous => ({
         owner, attempt: saved, storageBlocked: !storageReadable,
         booking: booking ?? (previous?.owner === owner && previous.booking?._id === saved?.bookingId ? previous.booking : undefined),
-        error: homeHelperCheckoutUnavailable(error) ? 'Home Helper checkout is temporarily unavailable. Check status again before starting another booking.' :
+        error: homeHelperCheckoutUnavailable(error) ? unavailableMessage :
           stale ? 'This time is no longer available. Select another time.' :
           !saved && checkoutInputError(error) ? checkoutInputError(error) :
           error instanceof CartSelectionChanged ? (saved ? 'Restore the original Home Helper package in your cart to recover this checkout.' : error.message) :
@@ -117,7 +125,7 @@ export function useHomeHelperCheckout(owner: string | undefined, token: string |
       unlock();
       setBusyOwner(undefined);
     }
-  }, [owner, token, transport, refreshSlots]);
+  }, [owner, token, transport, refreshSlots, canStartCheckout]);
 
   const needsRecovery = snapshot?.owner === owner && Boolean(snapshot?.attempt || snapshot?.storageBlocked);
   useEffect(() => {

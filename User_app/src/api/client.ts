@@ -2,6 +2,8 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import axios from 'axios';
 import { API_BASE_URL } from '../config/env';
+import { isNewBookingRequest } from '@/src/features/appUpdate/policy';
+import { blockNewBooking, updateMonitor, versionHeaders } from '@/src/features/appUpdate/runtime';
 
 import { DeviceEventEmitter } from 'react-native';
 
@@ -18,6 +20,12 @@ export const api = axios.create({
 });
 
 api.interceptors.request.use(async (config) => {
+  if (config.url?.startsWith('/') && !config.url.startsWith('//')) {
+    if (versionHeaders) config.headers.set(versionHeaders);
+    if (isNewBookingRequest(config.method, config.url, config.headers.get('Idempotency-Key')) && blockNewBooking()) {
+      throw Object.assign(new Error('Update GIGIMAN to make a new booking.'), { code: 'APP_UPDATE_REQUIRED' });
+    }
+  }
   const token = await AsyncStorage.getItem('gg_access_token');
   if (token && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${token}`;
@@ -28,6 +36,11 @@ api.interceptors.request.use(async (config) => {
 api.interceptors.response.use(
   (res) => res,
   async (error) => {
+    if (error?.response?.status === 426 && error.response.data?.code === 'APP_UPDATE_REQUIRED') {
+      updateMonitor?.applyRejection(error.response.data.policy);
+      return Promise.reject(error);
+    }
+    if (error?.code === 'APP_UPDATE_REQUIRED') return Promise.reject(error);
     //console.error('API ERROR:', error?.response?.data || error.message);
     if (error?.response?.status === 401) {
       // ⛔ Only emit FORCE_LOGOUT when the user was already fully verified.

@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { ActivityIndicator, Image as RNImage, StyleSheet, View, ImageStyle, StyleProp } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { API_BASE_URL } from "@/src/config/env";
+import { API_ORIGIN } from "@/src/config/env";
 
 let ExpoImageComponent: any = null;
 try {
@@ -20,7 +20,7 @@ export const getImageUrl = (rawUri?: string | null): string | null => {
     return trimmed;
   }
 
-  const serverOrigin = API_BASE_URL.replace(/\/api\/?$/, "");
+  const serverOrigin = API_ORIGIN;
   if (trimmed.startsWith("/")) {
     return `${serverOrigin}${trimmed}`;
   }
