@@ -2,6 +2,7 @@ import React from "react";
 import { View, TouchableOpacity, StyleSheet } from "react-native";
 import { useNavigation } from "@react-navigation/native";
 import { useBooking } from "@/src/context/BookingContext";
+import { getResumeBookingScreen } from '@/src/features/homeHelper/api';
 import AppText from "@/src/components/ui/AppText";
 
 export default function ResumeBar() {
@@ -13,11 +14,25 @@ export default function ResumeBar() {
   const latest = getLatestActiveBooking();
   if (!latest) return null;
 
-  const handlePress = () => {
-    if (latest.status === "searching") {
-      navigation.navigate("BookingTab", { screen: "Searching", params: { bookingId: latest._id } });
+  const handlePress = async () => {
+    if (latest.capacityCheckout) {
+      navigation.navigate("BookingTab", { screen: "BookingDetails", params: { bookingId: latest._id } });
+    } else if (latest.status === "searching") {
+      const screen = await getResumeBookingScreen(latest._id);
+      navigation.navigate("BookingTab", { screen, params: { bookingId: latest._id } });
     }
-    else if (latest.status === "otp" || latest.status === "in_progress") {
+    else if (
+      [
+        "accepted",
+        "assigned",
+        "provider_started_trip",
+        "provider_on_the_way",
+        "provider_arrived",
+        "otp",
+        "otp_verified",
+        "in_progress",
+      ].includes(latest.status)
+    ) {
       navigation.navigate("BookingTab", { screen: "BookingDetails", params: { bookingId: latest._id } });
     }
     else {

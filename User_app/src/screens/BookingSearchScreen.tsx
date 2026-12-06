@@ -13,14 +13,12 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BookingAPI } from "@/src/api/booking.api";
+import CancellationModal from "@/src/components/CancellationModal";
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
-import { socket } from "@/src/socket/socket";
 import { useTheme } from "@/src/theme/useTheme";
-import api from "../api/client";
-import { mapBookingToBookingItem } from "../utils/mapBooking";
-import CancellationModal from "@/src/components/CancellationModal";
 
 type Route = RouteProp<BookingParamList, "Searching">;
 
@@ -122,133 +120,130 @@ const PulseCore = ({ icon, color }: { icon: any; color: string }) => {
   );
 };
 
+// Radar Wave Expanding Animation
+const RadarPulseWave = ({ delay = 0 }: { delay?: number }) => {
+  const scale = useSharedValue(0.3);
+  const opacity = useSharedValue(0.7);
+  const { theme } = useTheme();
+
+  useEffect(() => {
+    scale.value = withDelay(
+      delay,
+      withRepeat(
+        withTiming(2.2, { duration: 2400, easing: Easing.out(Easing.ease) }),
+        -1,
+        false
+      )
+    );
+    opacity.value = withDelay(
+      delay,
+      withRepeat(
+        withTiming(0, { duration: 2400, easing: Easing.out(Easing.ease) }),
+        -1,
+        false
+      )
+    );
+  }, []);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+    opacity: opacity.value,
+  }));
+
+  return (
+    <Animated.View
+      style={[
+        styles.radarWave,
+        {
+          borderColor: theme.colors.primary,
+          backgroundColor: theme.colors.primary + "18",
+        },
+        animatedStyle,
+      ]}
+    />
+  );
+};
+
+// Live Scanning Loading Bar
+const LiveScanningBar = () => {
+  const progress = useSharedValue(0);
+  const { theme } = useTheme();
+
+  useEffect(() => {
+    progress.value = withRepeat(
+      withSequence(
+        withTiming(1, { duration: 1400, easing: Easing.inOut(Easing.ease) }),
+        withTiming(0, { duration: 1400, easing: Easing.inOut(Easing.ease) })
+      ),
+      -1,
+      true
+    );
+  }, []);
+
+  const animatedStyle = useAnimatedStyle(() => ({
+    width: `${25 + progress.value * 65}%`,
+    opacity: 0.7 + progress.value * 0.3,
+  }));
+
+  return (
+    <View style={styles.scanningTrack}>
+      <Animated.View
+        style={[
+          styles.scanningBar,
+          { backgroundColor: theme.colors.primary },
+          animatedStyle,
+        ]}
+      />
+    </View>
+  );
+};
+
 export default function BookingSearchScreen() {
   const route = useRoute<Route>();
   const navigation = useNavigation<any>();
   const { bookingId } = route.params;
-  const { upsertBooking, updateStatus, bookings, cancelBooking } = useBooking();
+  const { bookings, watchBooking, allowLegacyEvent, refreshBooking } = useBooking();
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const [searchMessage, setSearchMessage] = useState("Scanning nearby area...");
-  const redirectedRef = useRef(false);
+  const booking = bookings.find(item => item._id === bookingId);
+  const unpaid = ["pending", "unpaid"].includes(booking?.paymentStatus || "");
+  const searchMessage = unpaid ? "Waiting for payment..." : "Searching for a service provider?";
+  const redirectedRef = useRef<string | undefined>(undefined);
   const [cancelModalVisible, setCancelModalVisible] = useState(false);
 
 
 
 
-  /* 🔁 FETCH BOOKING */
-  useEffect(() => {
-    if (!bookingId) return;
-
-    const fetchBooking = async () => {
-      try {
-        const res = await api.get(`/booking/${bookingId}`);
-        if (res.data?.booking) {
-          const mapped = mapBookingToBookingItem(res.data.booking);
-          upsertBooking(mapped);
-
-          const isOnlineUnpaid = (mapped.paymentStatus === 'pending' || mapped.paymentStatus === 'unpaid');
-          if (isOnlineUnpaid) {
-            setSearchMessage("Waiting for payment...");
-          }
-        }
-      } catch {
-        console.log("Waiting for booking to be assigned...");
-      }
-    };
-
-    fetchBooking();
-  }, [bookingId]);
-
+  useEffect(() => watchBooking(bookingId), [bookingId, watchBooking]);
 
   useEffect(() => {
-    if (redirectedRef.current) return;
-    const booking = bookings.find(b => String(b._id) === String(bookingId));
-    if (!booking) return;
-
-    const isOnlineUnpaid = (booking.paymentStatus === 'pending' || booking.paymentStatus === 'unpaid');
-    if (isOnlineUnpaid) {
-      setSearchMessage("Waiting for payment...");
-      return;
-    }
-
-    if (
-      booking.status === "otp" ||
-      (booking.status as string) === "assigned"
-    ) {
-      redirectedRef.current = true;
+    if (!booking || redirectedRef.current === bookingId || !navigation.isFocused()) return;
+    const assigned = ["accepted", "assigned", "provider_started_trip", "provider_on_the_way",
+      "provider_arrived", "otp", "otp_verified", "in_progress", "completed"].includes(booking.status);
+    if (booking.capacityCheckout || (!unpaid && assigned)) {
+      redirectedRef.current = bookingId;
       navigation.replace("BookingDetails", { bookingId });
-    } else if (booking.assignmentStatus === "FAILED" || booking.status === "manual_assign") {
-      redirectedRef.current = true;
+    } else if (!unpaid && (booking.assignmentStatus === "FAILED" || booking.status === "manual_assign")) {
+      redirectedRef.current = bookingId;
       navigation.replace("BookingsMain", { activeTab: "manualAssignment" });
     }
+  }, [booking, bookingId, navigation, unpaid]);
+  const cancelInFlight = useRef(false);
+  const handleCancelConfirm = async (reason: string) => {
+    if (cancelInFlight.current) return;
 
-  }, [bookings, bookingId, navigation]);
-
-  /* 🔌 SOCKET */
-  useEffect(() => {
-
-
-    const onNoProvider = () => {
-      Alert.alert("No technicians available");
-      //navigation.goBack();
-    };
-
-    const onAccepted = (data: any) => {
-
-      const booking = data.booking;
-      const otp = data.otp;
-
-      if (!booking) return;
-
-      const mapped = mapBookingToBookingItem(booking, otp);
-
-      upsertBooking(mapped);
-
-      navigation.replace("BookingDetails", {
-        bookingId: booking._id,
-      });
-    };
-
-    //socket.on("servicer-accepted", onAccepted);
-    //socket.on("no-servicer-available", onNoProvider);
-
-    return () => {
-      //socket.off("servicer-accepted", onAccepted);
-      //socket.off("no-servicer-available", onNoProvider);
-    };
-  }, [bookingId, navigation]);
-
-
-
-  useEffect(() => {
-    const onOtpGenerated = ({ bookingId, otp }: any) => {
-      if (redirectedRef.current) return;
-
-      // Only update status & OTP — don't overwrite existing booking data
-      // (serviceCategoryName, address, name, etc. from servicer-accepted)
-      updateStatus(bookingId, "otp");
-      upsertBooking({
-        _id: bookingId,
-        status: "otp",
-        otp: String(otp),
-      } as any);
-
-      redirectedRef.current = true;
-      navigation.replace("BookingDetails", { bookingId });
-    };
-
-    socket.on("otp-generated", onOtpGenerated);
-
-    return () => {
-      socket.off("otp-generated", onOtpGenerated);
-    };
-  }, []);
-
-  const handleCancelConfirm = (reason: string) => {
-    socket.emit("user-cancel-booking", { bookingId, cancelReason: reason });
-    cancelBooking(bookingId, reason);
+    cancelInFlight.current = true;
     setCancelModalVisible(false);
+
+    try {
+      await BookingAPI.cancelBooking(bookingId, reason);
+      await refreshBooking(bookingId);
+    } catch (err) {
+      console.warn("Search cancel booking API error:", err);
+    } finally {
+      cancelInFlight.current = false;
+    }
+
     navigation.navigate("BookingsMain", { activeTab: "history" });
   };
 
@@ -290,23 +285,6 @@ export default function BookingSearchScreen() {
 
 
 
-  /* ⏳ ANIMATION */
-  useEffect(() => {
-    const messages = [
-      "Scanning nearby area...",
-      "Locating best experts...",
-      "Checking availability...",
-      "Matching your requirements..."
-    ];
-    let i = 0;
-    const interval = setInterval(() => {
-      i = (i + 1) % messages.length;
-      setSearchMessage(messages[i]);
-    }, 2500);
-    return () => clearInterval(interval);
-  }, []);
-
-
   return (
     <View style={[styles.container, { paddingTop: insets.top, backgroundColor: theme.colors.background }]}>
       <TouchableOpacity
@@ -325,6 +303,11 @@ export default function BookingSearchScreen() {
         <Ionicons name="information-circle-outline" size={26} color={theme.colors.text} />
       </TouchableOpacity>
       <View style={styles.orbitContainer}>
+        {/* Animated Radar Pulse Waves */}
+        <RadarPulseWave delay={0} />
+        <RadarPulseWave delay={800} />
+        <RadarPulseWave delay={1600} />
+
         {/* Outer Ring - Slow */}
         <OrbitRing size={width * 0.85} duration={15000} direction="ccw">
           <Satellite icon="build" color="#8B5CF6" offset={width * 0.425} />
@@ -350,9 +333,10 @@ export default function BookingSearchScreen() {
         <AppText weight="bold" size="h2" style={{ textAlign: 'center', marginBottom: 8, color: theme.colors.text }}>
           {searchMessage}
         </AppText>
-        <AppText color="textMuted" style={{ textAlign: 'center' }}>
+        <AppText color="textMuted" style={{ textAlign: 'center', marginBottom: 16 }}>
           Please wait while we connect you to GigiMan network
         </AppText>
+        <LiveScanningBar />
       </View>
       <CancellationModal
         visible={cancelModalVisible}
@@ -376,6 +360,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     position: 'relative',
+  },
+  radarWave: {
+    position: 'absolute',
+    width: 140,
+    height: 140,
+    borderRadius: 70,
+    borderWidth: 1.5,
   },
   ringContainer: {
     position: 'absolute',
@@ -422,6 +413,21 @@ const styles = StyleSheet.create({
   textContainer: {
     marginTop: 60,
     paddingHorizontal: 30,
+    alignItems: 'center',
+    width: '100%',
+  },
+  scanningTrack: {
+    width: 140,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#E2E8F0',
+    overflow: 'hidden',
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  scanningBar: {
+    height: '100%',
+    borderRadius: 2,
   },
   backButton: {
     position: 'absolute',

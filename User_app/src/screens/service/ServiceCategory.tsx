@@ -13,6 +13,7 @@ import {
   FlatList,
   Platform,
   RefreshControl,
+  StatusBar,
   StyleSheet,
   TouchableOpacity,
   View
@@ -25,6 +26,8 @@ interface CategoryItem {
   servicecategoryImage?: string;
   description?: string;
   price?: number;
+  originalPrice?: number;
+  offerPrice?: number;
   durationInMinutes?: number;
   employeeCount?: number;
   status?: string;
@@ -42,6 +45,7 @@ export default function ServiceCategory({ route, navigation }: any) {
   const { theme } = useTheme();
   const styles = createStyles(theme);
   const insets = useSafeAreaInsets();
+  const safeTop = insets.top > 0 ? insets.top : (Platform.OS === 'android' ? (StatusBar.currentHeight || 28) : 20);
 
   const { cartItems, addToCart, fetchCart } = useCartContext();
 
@@ -112,6 +116,7 @@ export default function ServiceCategory({ route, navigation }: any) {
       }
       navigation.navigate('Booking', {
         serviceCategoryId: item._id,
+        serviceData: item,
       });
     },
     [navigation]
@@ -196,10 +201,20 @@ export default function ServiceCategory({ route, navigation }: any) {
     <View
       style={[
         styles.safe,
-        { paddingTop: Platform.OS === 'android' ? insets.top : 0 },
+        { paddingTop: safeTop },
       ]}
     >
-      <AppHeader showBack onBackPress={() => navigation.navigate('MainServiceScreen')} title={serviceName} />
+      <AppHeader
+        showBack
+        onBackPress={() => {
+          if (navigation.canGoBack()) {
+            navigation.goBack();
+          } else {
+            navigation.navigate('MainServiceScreen');
+          }
+        }}
+        title={serviceName}
+      />
       <View style={{ flex: 1 }}>
         <FlatList
           style={{ flex: 1 }}
@@ -212,6 +227,8 @@ export default function ServiceCategory({ route, navigation }: any) {
               title={item.serviceCategoryName}
               description={item.description}
               price={item.price}
+              originalPrice={item.originalPrice}
+              offerPrice={item.offerPrice}
               duration={item.durationInMinutes}
               employeeCount={item.employeeCount}
               status={item.status}

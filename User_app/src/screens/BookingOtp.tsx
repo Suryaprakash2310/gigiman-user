@@ -1,8 +1,7 @@
 import { injectRazorpayData } from "@/src/utils/razorpayInjector";
 import { razorpayHTML } from "@/src/utils/razorpayTemplate";
 import { Ionicons } from "@expo/vector-icons";
-import { RouteProp, useNavigation, useRoute } from "@react-navigation/native";
-import CryptoJS from "crypto-js";
+import { RouteProp, useFocusEffect, useNavigation, useRoute } from "@react-navigation/native";
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -24,22 +23,31 @@ import Animated, {
   withDelay,
   withSpring,
 } from "react-native-reanimated";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+// Removed unused CryptoJS import and client-side payment signing helper for security
+import { handlePaymentShouldStartLoadWithRequest } from "@/src/utils/razorpayTemplate";
 import { WebView } from 'react-native-webview';
 
+import { BookingAPI } from "@/src/api/booking.api";
 import { initiateMaskedCall } from "@/src/api/call.api";
 import { CategoryService, ServiceAPI } from "@/src/api/service.api";
 import BookingDetailsCard from "@/src/components/BookingDetailsCard";
 import BookingProcessTracker from "@/src/components/BookingProcessTracker";
 import CancellationModal from "@/src/components/CancellationModal";
-import AppButton from "@/src/components/ui/AppButton";
+import LiveTrackingMap from "@/src/components/LiveTrackingMap";
+import { BookingLocationMap } from "@/src/components/booking";
+import ServiceTimerCard from "@/src/components/booking/ServiceTimerCard";
 import AppCard from "@/src/components/ui/AppCard";
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
+import { CheckoutStatusText, CheckoutTerms } from '@/src/features/homeHelper/CheckoutPanel';
+import { cancelCheckout, checkoutTransport } from '@/src/features/homeHelper/api';
+import { canPay, checkoutStatus } from '@/src/features/homeHelper/contract';
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
 import { useTheme } from "@/src/theme/useTheme";
 import { FEES } from "@/src/utils/enums/Fees";
-import { mapBookingToBookingItem } from "@/src/utils/mapBooking";
 import api from "../api/client";
+import AppButton from "../components/ui/AppButton";
 import AppHeader from "../components/ui/AppHeader";
 import { useAuth } from "../hook/useAuth";
 import { socket } from "../socket/socket";
@@ -49,13 +57,31 @@ type DetailsRoute = RouteProp<BookingParamList, "BookingDetails">;
 
 export default function BookingOtp() {
   const { theme } = useTheme();
-  const { user } = useAuth();
+  const { user, accessToken } = useAuth();
+  const insets = useSafeAreaInsets();
   const route = useRoute<DetailsRoute>();
   const { bookingId, activeTab } = route.params;
-  const { getBookingById, upsertBooking, cancelBooking, updateBookingItem } = useBooking();
+  const { getBookingById, upsertBooking, updateBookingItem, refreshBooking, watchBooking, allowLegacyEvent } = useBooking();
 
   const [loading, setLoading] = useState(true);
   const booking = getBookingById(bookingId);
+  const isLegacy = allowLegacyEvent(bookingId);
+  const cancelInFlight = React.useRef(false);
+  const paymentModalTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(paymentModalTimer.current), [bookingId]);
+  const [evidenceBookingId, setEvidenceBookingId] = useState<string>();
+  const isCapacity = Boolean(booking?.capacityCheckout);
+  const hasPaymentEvidence = evidenceBookingId === bookingId;
+  useFocusEffect(React.useCallback(() => {
+    let active = true;
+    setEvidenceBookingId(undefined);
+    if (isCapacity && user?._id) {
+      void checkoutTransport(user._id).read().then(attempt => {
+        if (active && attempt?.bookingId === bookingId && attempt.evidence) setEvidenceBookingId(bookingId);
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [bookingId, isCapacity, user?._id]));
 
   const fee = booking?.convenienceFee ?? FEES.CONVENIENCE_FEE;
 
@@ -72,6 +98,25 @@ export default function BookingOtp() {
     : '';
 
   const isScheduledBooking = !!(booking && (booking.isScheduled || booking.status === 'scheduled' || booking.scheduleDateTime));
+  const isServiceAccepted = !!(
+    booking?.status &&
+    [
+      'accepted',
+      'assigned',
+      'provider_started_trip',
+      'provider_on_the_way',
+      'provider_arrived',
+      'otp',
+      'otp_verified',
+      'in_progress',
+      'completed',
+    ].includes(booking.status)
+  );
+  const serviceName =
+    booking?.serviceCategoryName ||
+    (typeof (booking as any)?.serviceId === 'object' && (booking as any)?.serviceId?.name
+      ? (booking as any)?.serviceId?.name
+      : (booking as any)?.serviceName || 'Home Service');
 
   const serviceProposal = booking?.pendingServiceProposal;
   const proposalScale = useSharedValue(0);
@@ -273,12 +318,6 @@ export default function BookingOtp() {
     bookingRef.current = booking;
   }, [booking]);
 
-  const generateSignature = (orderId: string, paymentId: string) => {
-    const secret = '0L67Y5DD4Ai3Ksr9xgT6bfas';
-    const body = orderId + '|' + paymentId;
-    return CryptoJS.HmacSHA256(body, secret).toString(CryptoJS.enc.Hex);
-  };
-
   const resetPaymentSheetFields = () => {
     setCardNumber('');
     setCardExpiry('');
@@ -320,9 +359,9 @@ export default function BookingOtp() {
       } else {
         throw new Error(successRes.data?.message || "Failed to confirm payment on backend");
       }
-    } catch (err: any) {
-      console.error('Error in handleWebViewMessage:', err);
-      Alert.alert('Payment Error', err?.message || 'Failed to verify transaction');
+    } catch {
+      await fetchBooking(true);
+      Alert.alert('Payment status', 'Check the booking for the latest payment status before trying again.');
       setShowWebViewModal(false);
       setPaymentHtml(null);
       setPaying(false);
@@ -331,10 +370,18 @@ export default function BookingOtp() {
 
   const handleBalancePaymentOnline = async () => {
     try {
+      if (paying || !isLegacy) return;
       setPaying(true);
+      const current = await refreshBooking(bookingId, true);
+      if (!current || current.capacityCheckout || ["paid", "completed", "refunded"].includes(current.paymentStatus || "") ||
+        current.status === "cancelled") {
+        setShowPaymentSheet(false);
+        setPaying(false);
+        return;
+      }
 
       // Create order via backend
-      const payType = booking && booking.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
+      const payType = current.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
       const response = await api.post(`/booking/createorder/${bookingId}`, { paymentType: payType });
       const { keyId, orderId, amount } = response.data;
 
@@ -344,13 +391,22 @@ export default function BookingOtp() {
         keyId,
         amountPaise: amount,
         orderId,
+        serviceName: booking?.serviceCategoryName || "Remaining Balance Payment",
+        itemTotal: Math.round(amount / 100),
         prefillName: user?.fullName,
         prefillEmail: user?.email,
         prefillContact: user?.phone,
       });
 
+      // Dismiss the balance payment sheet first to allow iOS to present the Razorpay modal
+      setShowPaymentSheet(false);
+      resetPaymentSheetFields();
+
       setPaymentHtml(html);
-      setShowWebViewModal(true);
+      clearTimeout(paymentModalTimer.current);
+      paymentModalTimer.current = setTimeout(() => {
+        setShowWebViewModal(true);
+      }, Platform.OS === 'ios' ? 350 : 50);
     } catch (err: any) {
       console.error('Payment error:', err);
       Alert.alert(
@@ -399,7 +455,7 @@ export default function BookingOtp() {
 
     const scheduleTimeStr = booking.scheduleDateTime;
 
-    if (isScheduledBooking && scheduleTimeStr) {
+    if (!booking.capacityCheckout && isScheduledBooking && scheduleTimeStr) {
       const scheduledTime = new Date(scheduleTimeStr).getTime();
       const currentTime = Date.now();
       const oneDayInMs = 24 * 60 * 60 * 1000;
@@ -416,15 +472,26 @@ export default function BookingOtp() {
     setCancelModalVisible(true);
   };
 
-  const handleCancelConfirm = (reason: string) => {
-    socket.emit("user-cancel-booking", { bookingId, cancelReason: reason });
-    cancelBooking(bookingId, reason);
+  const handleCancelConfirm = async (reason: string) => {
+    if (cancelInFlight.current || !accessToken) return;
+    cancelInFlight.current = true;
     setCancelModalVisible(false);
-    navigation.navigate("BookingsMain", { activeTab: "history" });
+    try {
+      const current = await refreshBooking(bookingId, true);
+      if (!current || ["completed", "cancelled", "in_progress"].includes(current.status) ||
+        current.capacityCheckout?.cancellationState || current.capacityCheckout?.refundState) return;
+      if (current.capacityCheckout) {
+        await cancelCheckout(bookingId, accessToken, reason);
+      } else {
+        await BookingAPI.cancelBooking(bookingId, reason);
+      }
+    } catch {
+      Alert.alert("Cancellation status", "Check this booking for the latest cancellation and refund status.");
+    } finally {
+      await fetchBooking(true);
+      cancelInFlight.current = false;
+    }
   };
-
-
-
   const handleRejectService = async () => {
     const currentBooking = bookingRef.current;
     if (!serviceProposal || serviceActionLoading) return;
@@ -456,35 +523,170 @@ export default function BookingOtp() {
     // }, [serviceProposal]);
   };
 
-  // Fetch full booking from API to ensure technician name is available
-  const fetchBooking = async () => {
-    try {
-      setLoading(true);
-      const res = await api.get(`/booking/${bookingId}`);
+  // ===============================
+  // TIME-BASED SERVICE TIMER STATE & HELPERS
+  // ===============================
+  const [timerData, setTimerData] = useState<{
+    isTimeBased?: boolean;
+    timerStatus?: string;
+    remainingSeconds?: number;
+    extraRemainingSeconds?: number;
+    overtimeSeconds?: number;
+    totalDurationMinutes?: number;
+    startTime?: string | number;
+  } | null>(null);
 
-      const rawBooking = res.data?.booking || res.data?.data || res.data;
-      if (rawBooking && (rawBooking._id || rawBooking.id)) {
-        const mapped = mapBookingToBookingItem(rawBooking);
-
-        const currentBooking = bookingRef.current;
-        upsertBooking({
-          ...mapped,
-          otp: mapped.otp ?? currentBooking?.otp   // 🔑 PRESERVE OTP
-        });
-      } else {
-        console.warn(`[Flow Step 6 Warn] Unexpected backend response shape:`, res.data);
-      }
-    } catch (err: any) {
-      console.warn("Failed to fetch booking details:", err?.message || err);
-    } finally {
-      setLoading(false);
+  const getBookingDuration = (b: any): number => {
+    if (b?.durationInMinutes && Number(b.durationInMinutes) > 0) {
+      return Number(b.durationInMinutes);
     }
+    if (b?.workingHours && Number(b.workingHours) > 0) {
+      const wh = Number(b.workingHours);
+      return wh > 12 ? wh : wh * 60;
+    }
+    if (Array.isArray(b?.cartItems) && b.cartItems.length > 0) {
+      const sum = b.cartItems.reduce(
+        (acc: number, it: any) => acc + (Number(it.durationInMinutes || 0) * Number(it.quantity || 1)),
+        0
+      );
+      if (sum > 0) return sum;
+    }
+    return 60;
   };
 
-  useEffect(() => {
-    fetchBooking();
-  }, [bookingId]);
+  // Helper to parse timer data and accurately calculate remaining time from backend startTime
+  const parseAndSyncTimer = (raw: any, fallbackDuration: number = 60) => {
+    if (!raw) return null;
+    const data = raw.timerStatus || raw.timer || raw.serviceTimer || raw.data || raw;
+    const current = bookingRef.current;
+    const durationMins = Number(
+      data.totalDurationMinutes ||
+      data.durationInMinutes ||
+      raw.totalDurationMinutes ||
+      raw.durationInMinutes ||
+      getBookingDuration(current) ||
+      fallbackDuration
+    );
+    const totalSecs = durationMins * 60;
+    let startStr =
+      data.startTime ||
+      data.startedAt ||
+      data.serviceStartedAt ||
+      raw.serviceStartTime ||
+      raw.startedAt ||
+      current?.serviceStartTime;
 
+    let remainingSecs = data.remainingSeconds != null ? Number(data.remainingSeconds) : undefined;
+    let timerStatus = data.timerStatus || data.status || "RUNNING";
+    let overtimeSecs = Number(data.overtimeSeconds || 0);
+
+    // If remainingSeconds was directly provided from server/socket, infer startTime to synchronize clock
+    if (remainingSecs != null && !startStr) {
+      const elapsed = Math.max(0, totalSecs - remainingSecs);
+      startStr = new Date(Date.now() - (elapsed * 1000)).toISOString();
+    }
+
+    // Fallback: If service is already active/verified but startStr missing, initialize with current time
+    if (!startStr && ['in_progress', 'otp_verified'].includes(current?.status || '')) {
+      startStr = new Date().toISOString();
+    }
+
+    if (startStr) {
+      const startMs = new Date(startStr).getTime();
+      if (!isNaN(startMs) && startMs > 0) {
+        const elapsedSecs = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+        if (elapsedSecs < totalSecs) {
+          remainingSecs = totalSecs - elapsedSecs;
+          timerStatus = "RUNNING";
+        } else if (elapsedSecs < totalSecs + 600) {
+          remainingSecs = 0;
+          timerStatus = "EXTRA_TIME_RUNNING";
+          remainingSecs = (totalSecs + 600) - elapsedSecs;
+        } else {
+          remainingSecs = 0;
+          timerStatus = "OVERTIME_RUNNING";
+          overtimeSecs = elapsedSecs - (totalSecs + 600);
+        }
+      }
+    }
+
+    if (remainingSecs == null) {
+      remainingSecs = totalSecs;
+    }
+
+    return {
+      isTimeBased: true,
+      timerStatus,
+      remainingSeconds: Math.max(0, Number(remainingSecs)),
+      extraRemainingSeconds: timerStatus === "EXTRA_TIME_RUNNING" ? Math.max(0, Number(remainingSecs)) : 600,
+      overtimeSeconds: overtimeSecs,
+      totalDurationMinutes: durationMins,
+      startTime: startStr,
+    };
+  };
+
+  const getFallbackTimer = (b: any) => {
+    const duration = getBookingDuration(b);
+    const totalSecs = duration * 60;
+    const startStr = b?.serviceStartTime || b?.startedAt || b?.serviceStartedAt || new Date().toISOString();
+    const startMs = new Date(startStr).getTime();
+    let elapsedSecs = 0;
+    if (!isNaN(startMs) && startMs > 0) {
+      elapsedSecs = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    }
+    let timerStatus = "RUNNING";
+    let remainingSecs = totalSecs;
+    let extraRemainingSecs = 600;
+    let overtimeSecs = 0;
+
+    if (elapsedSecs < totalSecs) {
+      remainingSecs = totalSecs - elapsedSecs;
+      timerStatus = "RUNNING";
+    } else if (elapsedSecs < totalSecs + 600) {
+      remainingSecs = 0;
+      extraRemainingSecs = (totalSecs + 600) - elapsedSecs;
+      timerStatus = "EXTRA_TIME_RUNNING";
+    } else {
+      remainingSecs = 0;
+      extraRemainingSecs = 0;
+      overtimeSecs = elapsedSecs - (totalSecs + 600);
+      timerStatus = "OVERTIME_RUNNING";
+    }
+
+    return {
+      isTimeBased: true,
+      timerStatus,
+      remainingSeconds: remainingSecs,
+      extraRemainingSeconds: extraRemainingSecs,
+      overtimeSeconds: overtimeSecs,
+      totalDurationMinutes: duration,
+      startTime: startStr,
+    };
+  };
+
+  // Fetch full booking from API to ensure technician name is available
+  const fetchBooking = React.useCallback(async (force = false) => {
+    setLoading(true);
+    try { return await refreshBooking(bookingId, force); }
+    finally { setLoading(false); }
+  }, [bookingId, refreshBooking]);
+
+  useFocusEffect(React.useCallback(() => watchBooking(bookingId), [bookingId, watchBooking]));
+  useEffect(() => {
+    void fetchBooking();
+    const join = () => {
+      if (!bookingId) return;
+      socket.emit("join-tracking", { bookingId });
+      socket.emit("join-booking", { bookingId });
+      socket.emit("join", { bookingId });
+      socket.emit("join", bookingId);
+      socket.emit("join-room", bookingId);
+      socket.emit("join-service-timer", { bookingId });
+    };
+    if (socket.connected) join();
+    socket.on("connect", join);
+    return () => { socket.off("connect", join); };
+  }, [bookingId, fetchBooking]);
 
   useEffect(() => {
     const onExtraResponse = (data: any) => {
@@ -538,6 +740,183 @@ export default function BookingOtp() {
       socket.off("extra-service-proposed", onExtraServiceProposed);
     };
   }, [bookingId]);
+
+  const handleNavigateToReview = () => {
+    navigation.navigate("BookingTab", {
+      screen: "Review",
+      params: { bookingId: String(bookingId) },
+    });
+  };
+
+  const parseTimerRef = React.useRef(parseAndSyncTimer);
+  parseTimerRef.current = parseAndSyncTimer;
+  const capacityTimer = isCapacity && booking?.status === "in_progress" ? booking.serviceTimer : undefined;
+  useEffect(() => {
+    if (!capacityTimer) return;
+    const synced = parseTimerRef.current({ serviceTimer: capacityTimer });
+    if (synced) setTimerData(synced);
+  }, [capacityTimer]);
+
+  useEffect(() => {
+    if (isCapacity) return;
+    const controller = new AbortController();
+    const fetchTimerStatus = async () => {
+      try {
+        const res = await api.get(`/booking/${bookingId}/timer-status`, { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        const synced = parseAndSyncTimer(res.data, getBookingDuration(bookingRef.current));
+        if (synced) {
+          setTimerData(synced);
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+        // If timer-status endpoint not available, fallback to booking's own timestamps
+        if (bookingRef.current) {
+          const synced = parseAndSyncTimer(bookingRef.current, getBookingDuration(bookingRef.current));
+          if (synced) setTimerData(synced);
+        }
+      }
+    };
+
+    if (['in_progress', 'otp_verified'].includes(booking?.status || '')) {
+      if (!timerData) {
+        const initial = parseAndSyncTimer(booking, getBookingDuration(booking));
+        if (initial) setTimerData(initial);
+      }
+      fetchTimerStatus();
+    }
+
+    const onTimerStatus = (data: any) => {
+      if (!data) return;
+      const incomingId = String(data.bookingId || data.id || data._id || "");
+      if (incomingId !== String(bookingId) || !allowLegacyEvent(bookingId)) return;
+      const synced = parseAndSyncTimer(data, getBookingDuration(bookingRef.current));
+      if (synced) {
+        setTimerData(synced);
+      }
+    };
+
+    socket.on("service-timer-started", onTimerStatus);
+    socket.on("booking-timer-status", onTimerStatus);
+    socket.on("timer-status", onTimerStatus);
+    socket.on("timer-update", onTimerStatus);
+    socket.on("timer-tick", onTimerStatus);
+    socket.on("service-timer", onTimerStatus);
+    socket.on("extra-timer-extended", onTimerStatus);
+
+    return () => {
+      controller.abort();
+      socket.off("service-timer-started", onTimerStatus);
+      socket.off("booking-timer-status", onTimerStatus);
+      socket.off("timer-status", onTimerStatus);
+      socket.off("timer-update", onTimerStatus);
+      socket.off("timer-tick", onTimerStatus);
+      socket.off("service-timer", onTimerStatus);
+      socket.off("extra-timer-extended", onTimerStatus);
+    };
+  }, [bookingId, booking?.status, booking?.durationInMinutes, booking?.serviceStartTime, allowLegacyEvent, isCapacity]);
+
+  // Real-time 1-second countdown tick with timestamp reconciliation
+  useEffect(() => {
+    if (!['in_progress', 'otp_verified'].includes(booking?.status || '')) {
+      return;
+    }
+
+    const interval = setInterval(() => {
+      setTimerData((prev: any) => {
+        const current = bookingRef.current;
+        if (!prev) {
+          if (['in_progress', 'otp_verified'].includes(current?.status || '')) {
+            return parseAndSyncTimer(current, getBookingDuration(current));
+          }
+          return null;
+        }
+
+        // If we have startTime, recalculate with exact system clock
+        if (prev.startTime) {
+          const startMs = new Date(prev.startTime).getTime();
+          if (!isNaN(startMs) && startMs > 0) {
+            const durationMins = prev.totalDurationMinutes || getBookingDuration(current);
+            const totalSecs = durationMins * 60;
+            const elapsedSecs = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+
+            if (elapsedSecs < totalSecs) {
+              return {
+                ...prev,
+                timerStatus: 'RUNNING',
+                remainingSeconds: totalSecs - elapsedSecs,
+              };
+            } else if (elapsedSecs < totalSecs + 600) {
+              return {
+                ...prev,
+                timerStatus: 'EXTRA_TIME_RUNNING',
+                remainingSeconds: 0,
+                extraRemainingSeconds: (totalSecs + 600) - elapsedSecs,
+              };
+            } else {
+              return {
+                ...prev,
+                timerStatus: 'OVERTIME_RUNNING',
+                remainingSeconds: 0,
+                extraRemainingSeconds: 0,
+                overtimeSeconds: elapsedSecs - (totalSecs + 600),
+              };
+            }
+          }
+        }
+
+        // Fallback decrement if startTime not provided
+        if (prev.timerStatus === 'RUNNING') {
+          if (prev.remainingSeconds > 1) {
+            return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
+          } else {
+            return {
+              ...prev,
+              timerStatus: 'EXTRA_TIME_RUNNING',
+              remainingSeconds: 0,
+              extraRemainingSeconds: 600,
+            };
+          }
+        }
+
+        if (prev.timerStatus === 'EXTRA_TIME_RUNNING') {
+          if (prev.extraRemainingSeconds > 1) {
+            return { ...prev, extraRemainingSeconds: prev.extraRemainingSeconds - 1 };
+          } else {
+            return {
+              ...prev,
+              timerStatus: 'OVERTIME_RUNNING',
+              remainingSeconds: 0,
+              extraRemainingSeconds: 0,
+              overtimeSeconds: 1,
+            };
+          }
+        }
+
+        if (prev.timerStatus === 'OVERTIME_RUNNING') {
+          return {
+            ...prev,
+            overtimeSeconds: (prev.overtimeSeconds || 0) + 1,
+          };
+        }
+
+        return prev;
+      });
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [booking?.status]);
+
+  const formatTimerSeconds = (totalSecs: number = 0) => {
+    const mins = Math.floor(totalSecs / 60);
+    const secs = totalSecs % 60;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    if (hrs > 0) {
+      return `${hrs}h ${remMins.toString().padStart(2, '0')}m ${secs.toString().padStart(2, '0')}s`;
+    }
+    return `${remMins.toString().padStart(2, '0')} : ${secs.toString().padStart(2, '0')}`;
+  };
   const scale = useSharedValue(0);
   const opacity = useSharedValue(0);
 
@@ -682,6 +1061,13 @@ export default function BookingOtp() {
   };
 
   const handleCallPress = () => {
+    if (!isServiceAccepted || !booking?.phone) {
+      Alert.alert(
+        "Technician Not Assigned",
+        "A technician has not accepted your booking yet. You will be able to call them once a technician accepts your request."
+      );
+      return;
+    }
     Alert.alert(
       "Call Technician",
       "This will connect you via a secure masked number to protect your privacy.",
@@ -706,30 +1092,6 @@ export default function BookingOtp() {
   const otpBg = "#A5F3FC";
   const primaryTeal = "#0D9488";
 
-
-  if (!booking && loading) {
-    return (
-      <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
-        <ActivityIndicator size="large" color={theme.colors.primary} />
-        <AppText style={{ marginTop: 12 }}>Loading booking details...</AppText>
-      </View>
-    );
-  }
-
-  if (!booking) {
-    return (
-      <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
-        <AppText>No booking found.</AppText>
-      </View>
-    );
-  }
-  // if (!PendingRequest) {
-  //   return <Text> no pending request</Text>; // or loader
-  // }
-
-
-
-
   const handleBack = () => {
     if (activeTab) {
       navigation.navigate("BookingsMain", { activeTab });
@@ -740,25 +1102,108 @@ export default function BookingOtp() {
     }
   };
 
+  if (!booking && loading) {
+    return (
+      <View style={[styles.container, { backgroundColor: "#F8FAFC", paddingTop: insets.top }]}>
+        <AppHeader showBack={true} title="Booking Details" onBackPress={handleBack} />
+        <View style={{ flex: 1, justifyContent: "center", alignItems: "center", padding: 24 }}>
+          <ActivityIndicator size="large" color={theme.colors.primary} />
+          <AppText color="textMuted" style={{ marginTop: 14 }}>Loading booking details...</AppText>
+        </View>
+      </View>
+    );
+  }
+
+  if (!booking) {
+    return (
+      <View style={[styles.container, { backgroundColor: "#F8FAFC", paddingTop: insets.top }]}>
+        <AppHeader showBack={true} title="Booking Details" onBackPress={handleBack} />
+        <View style={{ flex: 1, justifyContent: "center", alignItems: "center", padding: 32 }}>
+          <View style={{
+            width: 72,
+            height: 72,
+            borderRadius: 36,
+            backgroundColor: "#F1F5F9",
+            alignItems: "center",
+            justifyContent: "center",
+            marginBottom: 16,
+          }}>
+            <Ionicons name="receipt-outline" size={36} color="#64748B" />
+          </View>
+          <AppText weight="bold" size="h3" style={{ color: "#0F172A", marginBottom: 6, textAlign: "center" }}>
+            Booking details unavailable
+          </AppText>
+          <AppText color="textMuted" style={{ textAlign: "center", fontSize: 14, lineHeight: 20, marginBottom: 20 }}>
+            Check again for the latest booking status.
+          </AppText>
+          <TouchableOpacity accessibilityRole="button" onPress={() => { void fetchBooking(true); }}>
+            <AppText color="primary" style={{ marginBottom: 16 }}>Check status</AppText>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={{
+              backgroundColor: theme.colors.primary,
+              paddingHorizontal: 20,
+              paddingVertical: 12,
+              borderRadius: 12,
+            }}
+            onPress={() => navigation.navigate("BookingsMain")}
+          >
+            <AppText weight="bold" style={{ color: "#FFFFFF" }}>
+              View All Bookings
+            </AppText>
+          </TouchableOpacity>
+        </View>
+      </View>
+    );
+  }
+
+
   return (
-    <View style={[styles.container, { backgroundColor: "#F8FAFC" }]}>
+    <View style={[styles.container, { backgroundColor: "#F8FAFC", paddingTop: insets.top }]}>
+      <AppHeader
+        showBack={true}
+        title="Booking Details"
+        showShadow={true}
+        onBackPress={handleBack}
+        rightIcon={
+          booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status) &&
+          !loading && (isLegacy || booking.capacityCheckout) && !booking.capacityCheckout?.cancellationState && !booking.capacityCheckout?.refundState
+            ? 'information-circle-outline'
+            : undefined
+        }
+        onRightPress={handleCancelPress}
+      />
+
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 60 }]}
         showsVerticalScrollIndicator={false}
       >
-        <AppHeader
-          showBack={true}
-          onBackPress={handleBack}
-          rightIcon={
-            booking && !['completed', 'cancelled', 'in_progress'].includes(booking.status)
-              ? 'information-circle-outline'
-              : undefined
-          }
-          onRightPress={handleCancelPress}
-        />
-
         {PendingRequest && !Array.isArray(PendingRequest.parts) && (
           <Text>Loading parts...</Text>
+        )}
+        {booking.capacityCheckout && (
+          <AppCard style={{ padding: 14, marginBottom: 12, gap: 8 }}>
+            <CheckoutStatusText status={booking.capacityCheckout} assignmentStatus={booking.assignmentStatus} hasEvidence={hasPaymentEvidence} />
+            <CheckoutTerms status={booking.capacityCheckout} />
+            <TouchableOpacity accessibilityRole="button" onPress={() => navigation.navigate("ProfileTab", { screen: "HelpCenterPage" })}>
+              <AppText color="primary">Get support</AppText>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => { void fetchBooking(true); }} disabled={loading} accessibilityRole="button">
+              <AppText color="primary">Check status</AppText>
+            </TouchableOpacity>
+            {canPay(booking.capacityCheckout) && !hasPaymentEvidence && !["paid", "completed"].includes(booking.paymentStatus || "") && user?._id && (
+              <TouchableOpacity accessibilityRole="button" onPress={async () => {
+                const attempt = await checkoutTransport(user._id).read().catch(() => undefined);
+                if (attempt?.bookingId === bookingId) {
+                  navigation.navigate('ServiceTab', { screen: 'Booking', params: { recoveryOnly: true } });
+                } else {
+                  Alert.alert('Payment status', 'Check your saved Home Helper checkout in Your Bookings or contact support.');
+                }
+              }}>
+                <AppText color="primary">Open checkout</AppText>
+              </TouchableOpacity>
+            )}
+          </AppCard>
         )}
         {/* Header Section */}
         <View style={styles.header}>
@@ -774,7 +1219,11 @@ export default function BookingOtp() {
                       ? theme.colors.primary + '30'
                       : ['pending', 'confirmed', 'searching'].includes(booking.status)
                         ? theme.colors.primary + '30'
-                        : brightCyan
+                        : ['provider_arrived', 'otp_verified', 'completed'].includes(booking.status)
+                          ? '#D1FAE5'
+                          : ['provider_started_trip', 'provider_on_the_way'].includes(booking.status)
+                            ? '#CCFBF1'
+                            : brightCyan
               },
               animatedCircleStyle,
             ]}
@@ -791,7 +1240,17 @@ export default function BookingOtp() {
                         ? 'alert-circle-outline'
                         : ['pending', 'confirmed', 'searching'].includes(booking.status)
                           ? 'search-outline'
-                          : 'person-outline'
+                          : ['provider_started_trip', 'provider_on_the_way'].includes(booking.status)
+                            ? 'navigate-outline'
+                            : booking.status === 'provider_arrived'
+                              ? 'location-outline'
+                              : booking.status === 'otp'
+                                ? 'key-outline'
+                                : booking.status === 'otp_verified'
+                                  ? 'checkmark-circle-outline'
+                                  : booking.status === 'in_progress'
+                                    ? 'construct-outline'
+                                    : 'person-outline'
               }
               size={32}
               color={
@@ -803,12 +1262,18 @@ export default function BookingOtp() {
                       ? theme.colors.primary
                       : ['pending', 'confirmed', 'searching'].includes(booking.status)
                         ? theme.colors.primary
-                        : "#0F172A"
+                        : ['provider_arrived', 'otp_verified', 'completed'].includes(booking.status)
+                          ? '#059669'
+                          : ['provider_started_trip', 'provider_on_the_way'].includes(booking.status)
+                            ? '#0D9488'
+                            : "#0F172A"
               }
             />
           </Animated.View>
           <AppText size="h3" weight="bold" style={styles.headerTitle}>
-            {booking.status === 'completed'
+            {booking.capacityCheckout && ['searching', 'manual_assign', 'scheduled'].includes(booking.status)
+              ? checkoutStatus(booking.capacityCheckout, hasPaymentEvidence, booking.assignmentStatus)
+              : booking.status === 'completed'
               ? 'Service Completed!'
               : booking.status === 'cancelled'
                 ? 'Booking Cancelled'
@@ -816,15 +1281,87 @@ export default function BookingOtp() {
                   ? 'Upcoming Service'
                   : booking.status === 'in_progress'
                     ? 'Service in Progress'
-                    : (booking.status === 'assigned' || booking.status === 'otp')
-                      ? 'Technician Assigned!'
-                      : ((booking.assignmentStatus === 'FAILED' || booking.status === 'manual_assign') && !booking.isManuallyAssigned)
-                        ? 'Awaiting Manual Assignment'
-                        : 'Searching Technician...'}
+                    : booking.status === 'otp_verified'
+                      ? 'OTP Verified!'
+                      : booking.status === 'otp'
+                        ? 'Start Service OTP'
+                        : booking.status === 'provider_arrived'
+                          ? 'Technician Arrived!'
+                          : booking.status === 'provider_on_the_way'
+                            ? 'Technician On The Way!'
+                            : booking.status === 'provider_started_trip'
+                              ? 'Technician Started Trip!'
+                              : (booking.status === 'accepted' || booking.status === 'assigned')
+                                ? 'Technician Assigned!'
+                                : ((booking.assignmentStatus === 'FAILED' || booking.status === 'manual_assign') && !booking.isManuallyAssigned)
+                                  ? 'Awaiting Manual Assignment'
+                                  : 'Searching Technician...'}
           </AppText>
+          {(booking.bookingCode || (booking._id && String(booking._id).startsWith('GGM-'))) ? (
+            <View style={{ alignItems: 'center', marginTop: 6 }}>
+              <View style={{ backgroundColor: '#EEF2FF', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 8, borderWidth: 1, borderColor: '#E0E7FF' }}>
+                <AppText size="caption" weight="bold" style={{ color: '#4F46E5', letterSpacing: 0.5 }}>
+                  BOOKING ID: {booking.bookingCode || String(booking._id)}
+                </AppText>
+              </View>
+            </View>
+          ) : null}
         </View>
 
         <Animated.View style={animatedContentStyle}>
+
+          {/* Completed Banner */}
+          {booking.status === 'completed' && (
+            <AppCard style={styles.completedCard}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <View style={[styles.iconCircle, { backgroundColor: '#DCFCE7', width: 48, height: 48, borderRadius: 24, marginRight: 0 }]}>
+                  <Ionicons name="checkmark-done-circle" size={30} color="#059669" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <AppText weight="bold" size="body" style={{ color: "#065F46", fontSize: 16 }}>
+                    Service Completed!
+                  </AppText>
+                  <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
+                    {booking.isReviewed
+                      ? "Thank you for your rating and feedback!"
+                      : "Your service has been completed successfully. Please share your rating and feedback."}
+                  </AppText>
+                </View>
+              </View>
+
+              {booking.isReviewed && booking.userRating ? (
+                <View style={styles.reviewedBadgeRow}>
+                  <View style={styles.starsRow}>
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <Ionicons
+                        key={star}
+                        name={star <= (booking.userRating || 0) ? "star" : "star-outline"}
+                        size={18}
+                        color="#F59E0B"
+                        style={{ marginRight: 2 }}
+                      />
+                    ))}
+                  </View>
+                  <AppText size="small" weight="bold" style={{ color: "#047857" }}>
+                    Your Rating: {booking.userRating}/5
+                  </AppText>
+                </View>
+              ) : null}
+
+              {!booking.isReviewed && (
+                <TouchableOpacity
+                  style={styles.reviewButton}
+                  onPress={handleNavigateToReview}
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name="star" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
+                  <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 15 }}>
+                    Rate & Review Service
+                  </AppText>
+                </TouchableOpacity>
+              )}
+            </AppCard>
+          )}
 
           {/* Cancelled Banner */}
           {booking.status === 'cancelled' && (
@@ -858,12 +1395,41 @@ export default function BookingOtp() {
 
 
           {/* 4 Process Booking Tracker */}
-          {booking.status !== 'cancelled' && (booking.paymentStatus !== 'pending' && booking.paymentStatus !== 'unpaid') && (
+          {(!booking.capacityCheckout || isServiceAccepted) && booking.status !== 'cancelled' && (booking.paymentStatus !== 'pending' && booking.paymentStatus !== 'unpaid') && (
             <BookingProcessTracker booking={booking} />
           )}
 
+          {/* Stage 7: OTP Verified Success Transition Banner */}
+          {booking.status === 'otp_verified' && (
+            <AppCard style={styles.otpVerifiedCard}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <View style={[styles.iconCircle, { backgroundColor: '#DCFCE7', width: 44, height: 44, borderRadius: 22 }]}>
+                  <Ionicons name="shield-checkmark" size={26} color="#166534" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <AppText weight="bold" size="body" style={{ color: "#166534" }}>
+                    OTP Verified Successfully!
+                  </AppText>
+                  <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
+                    Technician is starting your service now.
+                  </AppText>
+                </View>
+              </View>
+            </AppCard>
+          )}
+
+          {/* ⏱️ TIME-BASED SERVICE COUNTDOWN & EXTRA BUFFER TIMER CARD */}
+          {['in_progress', 'otp_verified'].includes(booking?.status || '') && (
+            <ServiceTimerCard
+              timerData={timerData || getFallbackTimer(booking)}
+              isOtpVerified={booking.status === 'otp_verified'}
+              serviceName={booking?.serviceCategoryName || (typeof booking?.serviceId === 'object' && booking?.serviceId?.name ? booking.serviceId.name : 'Job Service')}
+            />
+          )}
+
+
           {/* Remaining Balance / Unpaid Payment */}
-          {booking && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
+          {booking && !loading && isLegacy && !booking.capacityCheckout && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
             <AppCard style={styles.balancePaymentCard}>
               <AppText weight="bold" size="h3" style={{ marginBottom: 12 }}>
                 {paymentLabel} Payment
@@ -891,20 +1457,75 @@ export default function BookingOtp() {
             </AppCard>
           )}
 
-          {/* Technician Card */}
-          {booking.name && (['assigned', 'otp', 'in_progress', 'completed'].includes(booking.status) || booking.assignmentStatus === 'FAILED' || booking.status === 'manual_assign') && (
-            <BookingDetailsCard
-              name={booking.name ?? "Assigned Technician"}
-              role={booking.serviceCategoryName}
-              image={booking.image}
-              eta={booking.eta}
-              phone={booking.phone}
-              onCallPress={handleCallPress}
+          {/* 🗺️ LIVE MAP: Active ONLY during provider_started_trip, provider_on_the_way, and provider_arrived */}
+          {['provider_started_trip', 'provider_on_the_way', 'provider_arrived'].includes(booking.status) && (
+            <LiveTrackingMap
+              bookingId={booking._id}
+              status={booking.status}
+              customerCoordinates={booking.customerCoordinates}
+              customerAddress={booking.address}
+              initialProviderCoordinates={booking.providerCoordinates}
+              initialEta={booking.eta}
+              providerName={booking.name || "Technician"}
+              providerPhone={booking.phone}
             />
           )}
 
-          {/* OTP Section */}
-          {booking.otp && (booking.status === 'otp' || booking.status === 'assigned' || booking.rawStatus?.toLowerCase() === 'assigned' || booking.rawStatus?.toLowerCase() === 'accepted') && (
+          {/* Stage 2: Provider Accepted Confirmation Banner (No Map, No OTP) */}
+          {(booking.status === 'accepted' || (booking.status === 'assigned' && !booking.isManuallyAssigned)) && (
+            <AppCard style={styles.acceptedBannerCard}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <View style={[styles.iconCircle, { backgroundColor: '#E0F2FE', width: 44, height: 44, borderRadius: 22 }]}>
+                  <Ionicons name="checkmark-circle" size={26} color="#0284C7" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <AppText weight="bold" size="body" style={{ color: "#0369A1" }}>
+                    Service Provider Accepted!
+                  </AppText>
+                  <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
+                    {booking.name || "Technician"} has accepted your booking. You will be able to track their live location once they start the trip.
+                  </AppText>
+                </View>
+              </View>
+            </AppCard>
+          )}
+
+          {/* Stage 5: Provider Arrived Alert Banner */}
+          {booking.status === 'provider_arrived' && (
+            <AppCard style={styles.arrivedBannerCard}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <View style={[styles.iconCircle, { backgroundColor: '#D1FAE5', width: 44, height: 44, borderRadius: 22 }]}>
+                  <Ionicons name="location" size={26} color="#059669" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <AppText weight="bold" size="body" style={{ color: "#065F46" }}>
+                    Technician Arrived!
+                  </AppText>
+                  <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
+                    Your technician has reached your address. Please meet them to begin the service.
+                  </AppText>
+                </View>
+              </View>
+            </AppCard>
+          )}
+
+          {/* Technician Profile Card */}
+          {isServiceAccepted &&
+            (Boolean(booking.name || booking.phone) ||
+              booking.assignmentStatus === 'FAILED' ||
+              booking.status === 'manual_assign') && (
+              <BookingDetailsCard
+                name={booking.name ?? "Assigned Technician"}
+                role={booking.serviceCategoryName}
+                image={booking.image}
+                eta={['in_progress', 'otp_verified', 'completed'].includes(booking.status) ? undefined : booking.eta}
+                phone={booking.phone}
+                onCallPress={handleCallPress}
+              />
+            )}
+
+          {/* Stage 6: START SERVICE OTP (Share OTP with servicer) */}
+          {booking.otp && !['completed', 'cancelled', 'otp_verified', 'in_progress'].includes(booking.status) && (
             <View
               style={[
                 styles.otpContainer,
@@ -918,7 +1539,7 @@ export default function BookingOtp() {
                 {booking.otp ?? "----"}
               </AppText>
               <AppText size="small" style={styles.otpInstruction}>
-                Share this code with the technician
+                Share this code with the technician to begin service
               </AppText>
             </View>
           )}
@@ -1068,63 +1689,48 @@ export default function BookingOtp() {
 
 
 
-          {/* Arrival & Summary */}
-          {booking.rawStatus?.toLowerCase() === 'accepted' && (
-            <AppCard style={styles.arrivalCard}>
-              <View style={styles.arrivalHeader}>
-                <View
-                  style={[styles.iconCircle, { backgroundColor: primaryTeal }]}
-                >
-                  <Ionicons name="chevron-down" size={20} color="white" />
-                </View>
-                <AppText size="h3" weight="bold" style={styles.arrivalText}>
-                  Arriving soon
-                </AppText>
-              </View>
 
-              <View style={{ paddingHorizontal: 20 }}>
-                <TouchableOpacity
-                  style={[styles.callButton, calling && { opacity: 0.6 }]}
-                  onPress={handleCallPress}
-                  disabled={calling}
-                >
-                  <AppText style={styles.callText}>
-                    {calling ? "Connecting..." : "📞 Call Technician"}
-                  </AppText>
-                </TouchableOpacity>
-              </View>
-            </AppCard>
-          )}
 
           {/* Ongoing Service Extra Booking Card */}
-          {booking && ['assigned', 'otp', 'in_progress', 'manual_assign'].includes(booking.status) && (
-            <AppCard style={styles.addExtraCard}>
-              <View style={styles.addExtraHeader}>
-                <View style={[styles.iconCircle, { backgroundColor: "#EEF2FF" }]}>
-                  <Ionicons name="sparkles" size={22} color="#4F46E5" />
+          {booking &&
+            [
+              'accepted',
+              'assigned',
+              'provider_started_trip',
+              'provider_on_the_way',
+              'provider_arrived',
+              'otp',
+              'otp_verified',
+              'in_progress',
+              'manual_assign',
+            ].includes(booking.status) && (
+              <AppCard style={styles.addExtraCard}>
+                <View style={styles.addExtraHeader}>
+                  <View style={[styles.iconCircle, { backgroundColor: "#EEF2FF" }]}>
+                    <Ionicons name="sparkles" size={22} color="#4F46E5" />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <AppText weight="bold" size="h3" style={{ color: "#0F172A" }}>
+                      Need Extra Services?
+                    </AppText>
+                    <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
+                      Add extra tasks or services to your ongoing booking
+                    </AppText>
+                  </View>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <AppText weight="bold" size="h3" style={{ color: "#0F172A" }}>
-                    Need Extra Services?
-                  </AppText>
-                  <AppText size="small" color="textMuted" style={{ marginTop: 2 }}>
-                    Add extra tasks or services to your ongoing booking
-                  </AppText>
-                </View>
-              </View>
 
-              <TouchableOpacity
-                style={styles.addExtraBtn}
-                onPress={handleOpenAddExtraModal}
-                activeOpacity={0.85}
-              >
-                <Ionicons name="add-circle-outline" size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
-                <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 15 }}>
-                  + Add Extra Service
-                </AppText>
-              </TouchableOpacity>
-            </AppCard>
-          )}
+                <TouchableOpacity
+                  style={styles.addExtraBtn}
+                  onPress={handleOpenAddExtraModal}
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name="add-circle-outline" size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
+                  <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 15 }}>
+                    + Add Extra Service
+                  </AppText>
+                </TouchableOpacity>
+              </AppCard>
+            )}
 
 
 
@@ -1140,46 +1746,88 @@ export default function BookingOtp() {
                   Booking Summary
                 </AppText>
 
+                {!booking.capacityCheckout && (
+                <View style={styles.summaryRow}>
+                  <AppText style={{ color: "#475569" }}>Service Time</AppText>
+                  <AppText style={{ color: "#0F172A" }} weight="medium">
+                    {booking.scheduleDateTime
+                      ? new Date(booking.scheduleDateTime).toLocaleString(undefined, {
+                        month: "short",
+                        day: "numeric",
+                        year: "numeric",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hour12: true,
+                      })
+                      : booking.createdAt
+                        ? new Date(booking.createdAt).toLocaleString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                          year: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                          hour12: true,
+                        })
+                        : (booking.dateLabel ? `${booking.dateLabel} ${booking.timeLabel || ""}` : "Immediate")}
+                  </AppText>
+                </View>
+
+                )}
+
                 {booking.cartItems && booking.cartItems.length > 0 ? (
                   booking.cartItems.map((item, index) => (
                     <View key={`${item._id || item.serviceCategoryId || index}-${index}`} style={styles.summaryRow}>
-                      <AppText style={{ color: "#475569" }}>
+                      <AppText style={{ color: "#475569", flex: 1, marginRight: 8 }}>
                         {item.serviceCategoryName} {item.quantity > 1 ? `(x${item.quantity})` : ""}
                       </AppText>
-                      <AppText style={{ color: "#0F172A" }}>
-                        ₹{item.price * (item.quantity || 1)}
-                      </AppText>
+                      <View style={{ alignItems: "flex-end", flexShrink: 0 }}>
+                        <AppText style={{ color: "#0F172A" }} weight="semibold">
+                          ₹{item.price * (item.quantity || 1)}
+                        </AppText>
+                        {item.originalPrice != null && Number(item.originalPrice) > Number(item.price) && (
+                          <AppText size="caption" color="textMuted" style={{ textDecorationLine: 'line-through' }}>
+                            ₹{Number(item.originalPrice) * (item.quantity || 1)}
+                          </AppText>
+                        )}
+                      </View>
                     </View>
                   ))
                 ) : (
                   <View style={styles.summaryRow}>
-                    <AppText style={{ color: "#475569" }}>Service</AppText>
-                    <AppText style={{ color: "#0F172A" }}>
-                      {booking.serviceCategoryName}
-                    </AppText>
+                    <AppText style={{ color: "#475569", flex: 1, marginRight: 8 }}>Service</AppText>
+                    <View style={{ alignItems: "flex-end", flexShrink: 0 }}>
+                      <AppText style={{ color: "#0F172A" }} weight="semibold">
+                        {booking.serviceCategoryName}
+                      </AppText>
+                      {booking.originalPrice != null && Number(booking.originalPrice) > Number(booking.totalPrice) && (
+                        <AppText size="caption" color="textMuted" style={{ textDecorationLine: 'line-through' }}>
+                          ₹{booking.originalPrice}
+                        </AppText>
+                      )}
+                    </View>
                   </View>
                 )}
 
                 {(Array.isArray(booking.extraServices) ? booking.extraServices : []).filter(s => s && String(s.status).toUpperCase() === "APPROVED").map((extra, index) => (
                   <View key={`${extra._id || index}-${index}`} style={styles.summaryRow}>
-                    <AppText style={{ color: "#475569" }}>+ {extra.serviceName || "Extra Service"}</AppText>
-                    <AppText style={{ color: "#0F172A" }}>
+                    <AppText style={{ color: "#475569", flex: 1, marginRight: 8 }}>+ {extra.serviceName || "Extra Service"}</AppText>
+                    <AppText style={{ color: "#0F172A", flexShrink: 0 }}>
                       ₹{extra.price ?? 0}
                     </AppText>
                   </View>
                 ))}
 
-                {(booking.convenienceFee ?? FEES.CONVENIENCE_FEE) > 0 && (
+                {!booking.capacityCheckout && (booking.convenienceFee ?? FEES.CONVENIENCE_FEE) > 0 && (
                   <View style={styles.summaryRow}>
-                    <AppText style={{ color: "#475569" }}>Convenience Fee</AppText>
-                    <AppText style={{ color: "#0F172A" }}>
+                    <AppText style={{ color: "#475569", flex: 1, marginRight: 8 }}>Convenience Fee</AppText>
+                    <AppText style={{ color: "#0F172A", flexShrink: 0 }}>
                       ₹{booking.convenienceFee ?? FEES.CONVENIENCE_FEE}
                     </AppText>
                   </View>
                 )}
 
                 <View style={styles.divider} />
-                {booking.paymentStatus === 'partially_paid' && (booking.remainingAmount ?? 0) > 0 ? (
+                {booking.capacityCheckout ? null : booking.paymentStatus === 'partially_paid' && (booking.remainingAmount ?? 0) > 0 ? (
                   <>
                     <View style={styles.summaryRow}>
                       <AppText style={{ color: "#475569" }}>Total Price</AppText>
@@ -1264,7 +1912,7 @@ export default function BookingOtp() {
                     color={primaryTeal}
                     style={styles.detailIcon}
                   />
-                  <View>
+                  <View style={{ flex: 1 }}>
                     <AppText color="textMuted" size="small">
                       Duration
                     </AppText>
@@ -1273,6 +1921,58 @@ export default function BookingOtp() {
                     </AppText>
                   </View>
                 </View>
+
+                {/* Contact Phone */}
+                {Boolean(booking.receiverPhone || booking.userPhone || (user as any)?.phone || (user as any)?.phoneNo) && (
+                  <View style={styles.detailRow}>
+                    <Ionicons
+                      name="call-outline"
+                      size={20}
+                      color={primaryTeal}
+                      style={styles.detailIcon}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <AppText color="textMuted" size="small">
+                        Contact Phone
+                      </AppText>
+                      <AppText weight="medium" style={styles.detailText}>
+                        {booking.receiverPhone || booking.userPhone || (user as any)?.phone || (user as any)?.phoneNo}
+                      </AppText>
+                    </View>
+                  </View>
+                )}
+
+                {/* Technician Phone */}
+                {isServiceAccepted && Boolean(booking.phone) && (
+                  <View style={styles.detailRow}>
+                    <Ionicons
+                      name="person-circle-outline"
+                      size={20}
+                      color={primaryTeal}
+                      style={styles.detailIcon}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <AppText color="textMuted" size="small">
+                        Technician Phone ({booking.name || "Assigned Technician"})
+                      </AppText>
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
+                        <AppText weight="medium" style={styles.detailText}>
+                          {booking.phone}
+                        </AppText>
+                        <TouchableOpacity
+                          onPress={handleCallPress}
+                          style={styles.quickCallBtn}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons name="call" size={13} color="#FFFFFF" />
+                          <AppText size="small" weight="bold" style={{ color: "#FFFFFF", marginLeft: 4 }}>
+                            Call
+                          </AppText>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </View>
+                )}
 
                 {isScheduledBooking && (
                   <>
@@ -1292,7 +1992,30 @@ export default function BookingOtp() {
             </AppCard>
           )}
 
+          {/* 📍 GOOGLE MAP VIEW: Booking Location Map - Active ONLY after servicer accepts until OTP is verified */}
+          {['accepted', 'assigned', 'provider_started_trip', 'provider_on_the_way', 'provider_arrived', 'otp'].includes(booking.status) &&
+            (booking.customerCoordinates || booking.address) && (
+              <BookingLocationMap
+                coordinates={booking.customerCoordinates}
+                address={booking.address}
+                serviceName={serviceName}
+                addressTitle="Service Location on Google Maps"
+              />
+            )}
 
+          {/* Completed Bottom Review Button */}
+          {booking.status === 'completed' && !booking.isReviewed && (
+            <TouchableOpacity
+              style={styles.bottomReviewBtn}
+              onPress={handleNavigateToReview}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="star" size={20} color="#FFFFFF" style={{ marginRight: 8 }} />
+              <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 16 }}>
+                Rate & Review Service
+              </AppText>
+            </TouchableOpacity>
+          )}
 
         </Animated.View>
       </ScrollView>
@@ -1402,11 +2125,19 @@ export default function BookingOtp() {
           {paymentHtml && (
             <WebView
               originWhitelist={["*"]}
-              source={{ html: paymentHtml }}
-              javaScriptEnabled
-              domStorageEnabled
+              source={{ html: paymentHtml, baseUrl: "https://api.razorpay.com" }}
+              javaScriptEnabled={true}
+              domStorageEnabled={true}
               onMessage={handleWebViewMessage}
-              startInLoadingState
+              onShouldStartLoadWithRequest={handlePaymentShouldStartLoadWithRequest}
+              javaScriptCanOpenWindowsAutomatically={true}
+              setSupportMultipleWindows={false}
+              allowsInlineMediaPlayback={true}
+              mediaPlaybackRequiresUserAction={false}
+              sharedCookiesEnabled={true}
+              thirdPartyCookiesEnabled={true}
+              mixedContentMode="always"
+              startInLoadingState={true}
               renderLoading={() => (
                 <View style={{ ...StyleSheet.absoluteFillObject, justifyContent: "center", alignItems: "center", backgroundColor: '#ffffff' }}>
                   <ActivityIndicator size="large" color="#f97316" />
@@ -1497,13 +2228,18 @@ export default function BookingOtp() {
                           <AppText size="caption" color="textMuted" style={{ marginTop: 2 }}>
                             Staff: {item.employeeCount || 1} {(item.employeeCount || 1) === 1 ? 'pro' : 'pros'}
                           </AppText>
-                          <View style={{ flexDirection: "row", alignItems: "center", marginTop: 6, gap: 12 }}>
+                          <View style={{ flexDirection: "row", alignItems: "center", marginTop: 6, gap: 8 }}>
                             <AppText weight="bold" style={{ color: theme.colors.primary }}>
-                              ₹{price}
+                              ₹{item.offerPrice != null ? item.offerPrice : price}
                             </AppText>
+                            {item.originalPrice != null && Number(item.originalPrice) > Number(item.offerPrice != null ? item.offerPrice : price) && (
+                              <AppText size="caption" color="textMuted" style={{ textDecorationLine: 'line-through' }}>
+                                ₹{item.originalPrice}
+                              </AppText>
+                            )}
                             {item.durationInMinutes ? (
                               <AppText size="caption" color="textMuted">
-                                ⏱ Time: {item.durationInMinutes} mins
+                                ⏱ {item.durationInMinutes}m
                               </AppText>
                             ) : null}
                           </View>
@@ -1593,13 +2329,14 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    padding: 20,
-    paddingBottom: 100,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 60,
   },
   header: {
     alignItems: "center",
-    marginBottom: 24,
-    marginTop: 10,
+    marginBottom: 20,
+    marginTop: 6,
   },
   checkCircle: {
     width: 70,
@@ -1629,7 +2366,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.05,
     shadowRadius: 8,
     elevation: 2,
-    marginHorizontal: 4,
+    marginHorizontal: 0,
   },
   otpLabel: {
     marginBottom: 6,
@@ -1653,14 +2390,14 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.08,
     shadowRadius: 20,
     elevation: 10,
-    marginHorizontal: 4,
+    marginHorizontal: 0,
     marginBottom: 20,
     backgroundColor: "white",
   },
   arrivalHeader: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 20,
+    padding: 16,
     borderBottomWidth: 1,
     borderBottomColor: "#F1F5F9",
   },
@@ -1678,8 +2415,8 @@ const styles = StyleSheet.create({
   },
   actionButtons: {
     flexDirection: "row",
-    padding: 20,
-    gap: 16,
+    padding: 16,
+    gap: 12,
   },
   actionButton: {
     flex: 1,
@@ -1695,7 +2432,7 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   summaryContainer: {
-    padding: 20,
+    padding: 18,
     paddingTop: 0,
   },
   summaryTitle: {
@@ -1705,7 +2442,9 @@ const styles = StyleSheet.create({
   summaryRow: {
     flexDirection: "row",
     justifyContent: "space-between",
+    alignItems: "center",
     marginBottom: 10,
+    gap: 8,
   },
   divider: {
     height: 1,
@@ -1714,7 +2453,8 @@ const styles = StyleSheet.create({
   },
   detailRow: {
     flexDirection: "row",
-    marginBottom: 16,
+    marginBottom: 14,
+    alignItems: "flex-start",
   },
   detailIcon: {
     marginRight: 12,
@@ -1724,6 +2464,14 @@ const styles = StyleSheet.create({
     marginTop: 2,
     lineHeight: 20,
     color: "#0F172A",
+  },
+  quickCallBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#0D9488",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
   },
   footer: {
     position: "absolute",
@@ -2081,5 +2829,88 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     borderColor: "#FEE2E2",
+  },
+  acceptedBannerCard: {
+    marginBottom: 16,
+    padding: 16,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "#BAE6FD",
+    backgroundColor: "#F0F9FF",
+    marginHorizontal: 4,
+  },
+  arrivedBannerCard: {
+    marginBottom: 16,
+    padding: 16,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "#A7F3D0",
+    backgroundColor: "#ECFDF5",
+    marginHorizontal: 4,
+  },
+  otpVerifiedCard: {
+    marginBottom: 16,
+    padding: 16,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: "#BBF7D0",
+    backgroundColor: "#F0FDF4",
+    marginHorizontal: 4,
+  },
+  completedCard: {
+    marginBottom: 16,
+    padding: 18,
+    borderRadius: 20,
+    borderWidth: 1.5,
+    borderColor: "#A7F3D0",
+    backgroundColor: "#ECFDF5",
+    marginHorizontal: 4,
+    shadowColor: "#059669",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 3,
+  },
+  reviewButton: {
+    backgroundColor: "#0D9488",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 14,
+    borderRadius: 14,
+    marginTop: 14,
+    shadowColor: "#0D9488",
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  bottomReviewBtn: {
+    backgroundColor: "#0D9488",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 16,
+    borderRadius: 16,
+    marginHorizontal: 4,
+    marginBottom: 20,
+    shadowColor: "#0D9488",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.25,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  reviewedBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 14,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: "#A7F3D0",
+  },
+  starsRow: {
+    flexDirection: "row",
+    alignItems: "center",
   },
 });

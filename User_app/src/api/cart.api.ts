@@ -1,3 +1,4 @@
+import type { AxiosRequestConfig } from 'axios';
 import apiClient from "./client";
 
 export interface CartItem {
@@ -5,6 +6,8 @@ export interface CartItem {
   serviceCategoryId: string;
   serviceCategoryName: string;
   price: number;
+  originalPrice?: number;
+  offerPrice?: number;
   durationInMinutes: number;
   employeeCount: number;
   quantity: number;
@@ -19,6 +22,7 @@ export interface CartResponse {
     user: string;
     items: CartItem[];
     totalPrice: number;
+    totalOriginalPrice?: number;
     createdAt?: string;
     updatedAt?: string;
   };
@@ -36,6 +40,8 @@ export interface SuggestionResponse {
       description?: string;
       servicecategoryImage?: string;
       price: number;
+      originalPrice?: number;
+      offerPrice?: number;
       durationInMinutes: number;
       employeeCount: number;
     }>;
@@ -53,8 +59,8 @@ export const CartAPI = {
     return res.data;
   },
 
-  async getCart(): Promise<CartResponse> {
-    const res = await apiClient.get<CartResponse>("/cart");
+  async getCart(config?: AxiosRequestConfig): Promise<CartResponse> {
+    const res = await apiClient.get<CartResponse>("/cart", config);
     return res.data;
   },
 

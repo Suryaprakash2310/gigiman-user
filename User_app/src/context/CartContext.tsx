@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, ReactNode, useContext, useEffect, useState } from 'react';
 import { Alert } from 'react-native';
 import { CartAPI, CartItem } from '../api/cart.api';
 import { useAuthContext } from './AuthContext';
@@ -6,6 +6,7 @@ import { useAuthContext } from './AuthContext';
 interface CartContextType {
   cartItems: CartItem[];
   totalPrice: number;
+  totalOriginalPrice: number;
   suggestions: any[];
   isLoading: boolean;
   addToCart: (serviceCategoryId: string, type?: 'MAIN' | 'EXTRA', clearExist?: boolean) => Promise<void>;
@@ -20,9 +21,10 @@ const CartContext = createContext<CartContextType | null>(null);
 export const CartProvider = ({ children }: { children: ReactNode }) => {
   const [cartItems, setCartItems] = useState<CartItem[]>([]);
   const [totalPrice, setTotalPrice] = useState<number>(0);
+  const [totalOriginalPrice, setTotalOriginalPrice] = useState<number>(0);
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(false);
-  
+
   const { accessToken, user } = useAuthContext();
 
   const fetchCart = async () => {
@@ -33,6 +35,10 @@ export const CartProvider = ({ children }: { children: ReactNode }) => {
       if (res.success && res.cart) {
         setCartItems(res.cart.items || []);
         setTotalPrice(res.cart.totalPrice || 0);
+        setTotalOriginalPrice(
+          res.cart.totalOriginalPrice ||
+          (res.cart.items || []).reduce((sum, item) => sum + (Number(item.originalPrice || item.price) * item.quantity), 0)
+        );
       }
     } catch (err) {
       console.error('Failed to fetch cart:', err);
@@ -78,8 +84,11 @@ export const CartProvider = ({ children }: { children: ReactNode }) => {
       if (res.success && res.cart) {
         setCartItems(res.cart.items || []);
         setTotalPrice(res.cart.totalPrice || 0);
-        // Non-blocking background fetch
-        fetchSuggestions().catch(() => {});
+        setTotalOriginalPrice(
+          res.cart.totalOriginalPrice ||
+          (res.cart.items || []).reduce((sum, item) => sum + (Number(item.originalPrice || item.price) * item.quantity), 0)
+        );
+        await fetchSuggestions();
       }
     } catch (err: any) {
       console.error('Failed to add to cart:', err);
@@ -118,7 +127,11 @@ export const CartProvider = ({ children }: { children: ReactNode }) => {
       if (res.success && res.cart) {
         setCartItems(res.cart.items || []);
         setTotalPrice(res.cart.totalPrice || 0);
-        fetchSuggestions().catch(() => {});
+        setTotalOriginalPrice(
+          res.cart.totalOriginalPrice ||
+          (res.cart.items || []).reduce((sum, item) => sum + (Number(item.originalPrice || item.price) * item.quantity), 0)
+        );
+        await fetchSuggestions();
       }
     } catch (err) {
       console.error('Failed to remove from cart:', err);
@@ -131,6 +144,7 @@ export const CartProvider = ({ children }: { children: ReactNode }) => {
   const clearCart = () => {
     setCartItems([]);
     setTotalPrice(0);
+    setTotalOriginalPrice(0);
     setSuggestions([]);
   };
 
@@ -151,6 +165,7 @@ export const CartProvider = ({ children }: { children: ReactNode }) => {
     <CartContext.Provider value={{
       cartItems,
       totalPrice,
+      totalOriginalPrice,
       suggestions,
       isLoading,
       addToCart,

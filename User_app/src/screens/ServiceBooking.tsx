@@ -1,19 +1,19 @@
 import { socket } from '@/src/socket/socket';
 import { injectRazorpayData } from '@/src/utils/razorpayInjector';
-import { razorpayHTML } from '@/src/utils/razorpayTemplate';
+import { handlePaymentShouldStartLoadWithRequest, razorpayHTML } from '@/src/utils/razorpayTemplate';
 import { Ionicons } from '@expo/vector-icons';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
-import { useFocusEffect, useNavigation } from '@react-navigation/native';
-import CryptoJS from 'crypto-js';
-import React, { useCallback, useEffect, useState } from 'react';
+import { StackActions, useFocusEffect, useNavigation } from '@react-navigation/native';
+// Removed unused CryptoJS import and client-side payment signing helper for security
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
-  Dimensions,
   Image,
   Modal,
   Platform,
   ScrollView,
+  StatusBar,
   StyleSheet,
   TextInput,
   TouchableOpacity,
@@ -26,10 +26,13 @@ import { WebView } from 'react-native-webview';
 import apiClient from '@/src/api/client';
 import AppButton from '@/src/components/ui/AppButton';
 import AppHeader from '@/src/components/ui/AppHeader';
+import AppSearchBar from '@/src/components/ui/AppSearchbar';
 import AppText from '@/src/components/ui/AppText';
 import CalendarModal from '@/src/components/ui/CalendarModal';
 import DateTimePicker from '@react-native-community/datetimepicker';
 
+import { getAddressesAPI } from '@/src/api/auth';
+import { BookingAPI } from '@/src/api/booking.api';
 import { CouponAPI } from '@/src/api/coupon.api';
 import { ServiceAPI } from '@/src/api/service.api';
 import { useAuthContext } from '@/src/context/AuthContext';
@@ -46,19 +49,31 @@ import ScheduleSelector from '@/src/components/booking/ScheduleSelector';
 import ServiceDescription from '@/src/components/booking/ServiceDescription';
 import ServiceHeader from '@/src/components/booking/ServiceHeader';
 import { AppTabsParamList } from '@/src/navigation/AppStack';
+import { useRecurringStore } from '@/src/store/recurringStore';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { CheckoutPanel } from '@/src/features/homeHelper/CheckoutPanel';
+import { checkoutBookingTab, checkoutRequest, confirmedCheckout, takeConfirmedCheckout } from '@/src/features/homeHelper/checkout';
+import { availabilityError, bookingFlow, calendarDate, calendarKey, istDate, readPaymentMessage, regionSlug, selectedAvailableSlot } from '@/src/features/homeHelper/contract';
+import { useActiveBookingScreen, useHomeHelperAvailability } from '@/src/features/homeHelper/useAvailability';
+import { blockNewBooking } from '@/src/features/appUpdate/runtime';
+import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
+import { mapBookingToBookingItem } from '@/src/utils/mapBooking';
+
 import { isComingSoon } from '@/src/utils/serviceStatus';
+
+const canStartCheckout = () => !blockNewBooking();
 
 type Nav = BottomTabNavigationProp<AppTabsParamList, 'BookingTab'>;
 
 interface Props {
-  route: {
-    params: {
-      serviceCategoryId: string;
+  route?: {
+    params?: {
+      serviceCategoryId?: string;
       serviceData?: any;
       selectedAddress?: any;
       fromMain?: boolean;
+      recoveryOnly?: boolean;
       domainServiceId?: string;
     };
   };
@@ -68,23 +83,27 @@ interface ServiceCategory {
   _id: string;
   serviceCategoryName: string;
   price: number;
+  originalPrice?: number;
+  offerPrice?: number;
   durationInMinutes: number;
   servicecategoryImage?: string;
   description?: string;
   domainService?: string;
+  bookingFlow?: 'legacy' | 'home_helper_v2';
+  parentServiceName?: string;
   status?: string;
 }
 
-const { width } = Dimensions.get('window');
-
 const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
-  const { serviceCategoryId, serviceData, fromMain, domainServiceId } = route.params || {};
-  const { user } = useAuthContext();
+  const { serviceCategoryId, serviceData, fromMain, domainServiceId, recoveryOnly } = route?.params || {};
+  const { user, accessToken } = useAuthContext();
   const { theme } = useTheme();
   const styles = createStyles(theme);
   const navigation = useNavigation<any>();
   const insets = useSafeAreaInsets();
-  const { upsertBooking } = useBooking();
+  const safeTop = insets.top > 0 ? insets.top : (Platform.OS === 'android' ? (StatusBar.currentHeight || 28) : 20);
+  const safeBottom = Math.max(insets.bottom, 12);
+  const { bookings, upsertBooking, refreshBooking, refreshBookings, cancelBooking, updateBookingItem } = useBooking();
   const convenienceFee = FEES.CONVENIENCE_FEE;
 
   const { cartItems, totalPrice: cartTotalPrice, clearCart, removeFromCart } = useCartContext();
@@ -104,16 +123,39 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   }, [filteredCartItems]);
 
   // State management
-  const [category, setCategory] = useState<ServiceCategory | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [category, setCategory] = useState<ServiceCategory | null>(() => {
+    if (serviceData) {
+      return {
+        _id: serviceData._id,
+        serviceCategoryName: serviceData.serviceCategoryName || serviceData.name,
+        price: serviceData.offerPrice != null ? serviceData.offerPrice : (serviceData.price || 0),
+        originalPrice: serviceData.originalPrice || serviceData.price,
+        offerPrice: serviceData.offerPrice || serviceData.price,
+        durationInMinutes: serviceData.durationInMinutes || 60,
+        description: serviceData.description,
+        servicecategoryImage: serviceData.servicecategoryImage || serviceData.servicecategroyImage || serviceData.serviceImage,
+        domainService: serviceData.domainService,
+        parentServiceName: serviceData.parentServiceName || serviceData.domainServiceName,
+        status: serviceData.status,
+      };
+    }
+    return null;
+  });
+  const [loading, setLoading] = useState(!serviceData && !isCartCheckout);
   const [booking, setBooking] = useState(false);
   const [quantity, setQuantity] = useState(1);
-  const [bookingMode, setBookingMode] = useState<'now' | 'schedule'>('now');
+  const [bookingMode, setBookingMode] = useState<'now' | 'schedule' | 'recurring'>('now');
   const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [selectedTime, setSelectedTime] = useState<Date | null>(null);
+  const [selectedSlotId, setSelectedSlotId] = useState<string>("");
+  const [selectedSlotLabel, setSelectedSlotLabel] = useState<string>("");
   const [showCalendar, setShowCalendar] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [selectedAddress, setSelectedAddress] = useState<any>(null);
+  const [savedAddresses, setSavedAddresses] = useState<any[]>([]);
+  const [showAddressModal, setShowAddressModal] = useState(false);
+  const [addressSearchQuery, setAddressSearchQuery] = useState("");
+  const [locatingAddress, setLocatingAddress] = useState(false);
 
   const isRegionAllowed = 
     user?.isRegionAllowed !== false && 
@@ -136,35 +178,91 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
   // Payment Option & Simulation States
   const [paymentType, setPaymentType] = useState<'FULL' | 'ADVANCE'>('FULL');
-  const [showPaymentSheet, setShowPaymentSheet] = useState(false);
-  const [showCancelConfirm, setShowCancelConfirm] = useState(false);
-
-  const handleClosePaymentSheet = () => {
-    if (paying) return;
-    setShowCancelConfirm(true);
-  };
-
-  const handleConfirmCancel = () => {
-    setShowCancelConfirm(false);
-    if (currentBookingId && socket && socket.connected) {
-      socket.emit("user-cancel-booking", {
-        bookingId: currentBookingId,
-        cancelReason: "Payment cancelled by user",
-      });
-    }
-    setShowPaymentSheet(false);
-    resetPaymentSheetFields();
-  };
   const [currentBookingId, setCurrentBookingId] = useState<string | null>(null);
-  const [paymentMethodType, setPaymentMethodType] = useState<'CARD' | 'UPI'>('CARD');
-  const [cardNumber, setCardNumber] = useState('');
-  const [cardExpiry, setCardExpiry] = useState('');
-  const [cardCvv, setCardCvv] = useState('');
-  const [cardName, setCardName] = useState('');
-  const [upiId, setUpiId] = useState('');
   const [paying, setPaying] = useState(false);
   const [paymentHtml, setPaymentHtml] = useState<string | null>(null);
   const [showWebViewModal, setShowWebViewModal] = useState(false);
+  const [showPaymentSummarySheet, setShowPaymentSummarySheet] = useState(false);
+
+  const screenActive = useActiveBookingScreen();
+  const [v2Day, setV2Day] = useState<string>();
+  const [v2Selection, setV2Selection] = useState<{ key: string; start: string }>();
+  const v2Gateway = useRef<{ owner: string; orderId: string; received: boolean; open: boolean } | null>(null);
+  const v2Opening = useRef(false);
+  const isActive = useRef(screenActive);
+  isActive.current = screenActive;
+  const cartIds = JSON.stringify(filteredCartItems.map(item => item.serviceCategoryId));
+  const [cartRouting, setCartRouting] = useState<{ key: string; homeIds?: string[]; failed?: boolean }>();
+  const [routingRetry, setRoutingRetry] = useState(0);
+  const [categoryRouteError, setCategoryRouteError] = useState<string>();
+  useEffect(() => {
+    if (!isCartCheckout || recoveryOnly || !screenActive) return;
+    let current = true;
+    const ids: string[] = JSON.parse(cartIds);
+    Promise.all([...new Set(ids)].map(async id => ({ id, flow: bookingFlow((await ServiceAPI.getServiceCategoryByIdAPI(id)).bookingFlow) })))
+      .then(routes => {
+        if (!current) return;
+        setCartRouting(routes.some(route => !route.flow)
+          ? { key: cartIds, failed: true }
+          : { key: cartIds, homeIds: routes.filter(route => route.flow === 'home_helper_v2').map(route => route.id) });
+      })
+      .catch(() => { if (current) setCartRouting({ key: cartIds, failed: true }); });
+    return () => { current = false; };
+  }, [cartIds, isCartCheckout, recoveryOnly, screenActive, routingRetry]);
+  const cartRoute = cartRouting?.key === cartIds ? cartRouting : undefined;
+  const cartPackage = filteredCartItems.find(item => cartRoute?.homeIds?.includes(item.serviceCategoryId));
+  const routeReady = isCartCheckout ? !!cartRoute?.homeIds : !!category?.bookingFlow &&
+    category._id.toLowerCase() === String(serviceCategoryId || serviceData?._id || '').toLowerCase();
+  const routeError = isCartCheckout
+    ? cartRoute?.failed ? 'Could not check booking options. Please try again.' : undefined
+    : categoryRouteError;
+  const packageId = recoveryOnly || !routeReady ? undefined : isCartCheckout ? cartPackage?.serviceCategoryId :
+    category?.bookingFlow === 'home_helper_v2' ? category._id : undefined;
+  const regionHint = selectedAddress ? regionSlug(selectedAddress.region || user?.region) : '';
+  const longitude = selectedAddress?.longitude ?? selectedAddress?.location?.coordinates?.[0];
+  const latitude = selectedAddress?.latitude ?? selectedAddress?.location?.coordinates?.[1];
+  const addressKey = JSON.stringify([
+    user?._id, selectedAddress?._id, latitude, longitude, selectedAddress?.line1,
+    selectedAddress?.address, selectedAddress?.flatNo, selectedAddress?.apartmentName, selectedAddress?.floor,
+    selectedAddress?.area, selectedAddress?.landmark, selectedAddress?.title, selectedAddress?.receiverPhone, selectedAddress?.receiverName,
+  ]);
+  const addressLine = selectedAddress?.line1 || selectedAddress?.address;
+  const availability = useHomeHelperAvailability(screenActive, packageId, regionHint, bookingMode === 'schedule', v2Day, addressKey,
+    addressLine, longitude, latitude, Number(isCartCheckout ? cartPackage?.durationInMinutes : category?.durationInMinutes) || undefined);
+  const isV2 = Boolean(packageId);
+  const selectedStart = v2Selection?.key === availability.queryKey
+    ? selectedAvailableSlot(availability.slots || [], v2Selection.start)?.serviceStartsAt : undefined;
+  useEffect(() => {
+    if (!selectedStart) setV2Selection(undefined);
+  }, [selectedStart, availability.queryKey]);
+  useEffect(() => {
+    if (isV2 && quantity > 1) setQuantity(1);
+  }, [isV2, quantity]);
+
+  const clearV2Slot = useCallback(() => {
+    setV2Selection(undefined);
+    availability.invalidate();
+  }, [availability.invalidate]);
+  const checkout = useHomeHelperCheckout(user?._id, accessToken, screenActive, clearV2Slot, canStartCheckout);
+  const confirmed = confirmedCheckout(checkout.attempt, checkout.booking);
+  const handedOffCheckout = useRef<string | undefined>(undefined);
+  const checkedConfirmation = useRef<string | undefined>(undefined);
+  const confirmedByRecovery = bookings.find(item => item._id === checkout.attempt?.bookingId &&
+    item.capacityCheckout?.paymentState === 'CONFIRMED' && !item.capacityCheckout.cancellationState &&
+    !item.capacityCheckout.refundState);
+  useEffect(() => {
+    if (!screenActive || checkout.busy || confirmed || !confirmedByRecovery ||
+        checkedConfirmation.current === confirmedByRecovery._id) return;
+    checkedConfirmation.current = confirmedByRecovery._id;
+    void checkout.run('recover');
+  }, [screenActive, checkout.busy, checkout.run, confirmed, confirmedByRecovery]);
+  useEffect(() => {
+    if (checkout.booking?._id) void refreshBooking(checkout.booking._id);
+  }, [checkout.booking?._id, checkout.booking?.capacityCheckout.paymentState, refreshBooking]);
+  const calendarMin = useMemo(() => isV2 ? calendarDate(availability.tomorrow) : new Date(Date.now() + 86400000),
+    [isV2, availability.tomorrow]);
+  const v2CalendarDate = useMemo(() => calendarDate(availability.date), [availability.date]);
+  const calendarMax = useMemo(() => isV2 ? calendarDate(availability.lastDay) : undefined, [isV2, availability.lastDay]);
 
   // Load service on mount
   useEffect(() => {
@@ -178,32 +276,96 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         domainService: domainServiceId || filteredCartItems[0]?.domainService?._id || filteredCartItems[0]?.domainService || '',
       });
       setLoading(false);
-    } else {
+    } else if ((serviceCategoryId || serviceData?._id) && serviceCategoryId !== 'undefined' && serviceCategoryId !== 'null' && serviceCategoryId !== 'cart') {
       loadService();
+    } else if (serviceData && !category) {
+      const formattedCategory: ServiceCategory = {
+        _id: serviceData._id,
+        serviceCategoryName: serviceData.serviceCategoryName || serviceData.name,
+        price: serviceData.offerPrice != null ? serviceData.offerPrice : (serviceData.price || 0),
+        originalPrice: serviceData.originalPrice || serviceData.price,
+        offerPrice: serviceData.offerPrice || serviceData.price,
+        durationInMinutes: serviceData.durationInMinutes || 60,
+        description: serviceData.description,
+        servicecategoryImage: serviceData.servicecategoryImage || serviceData.servicecategroyImage || serviceData.serviceImage,
+        domainService: serviceData.domainService,
+        status: serviceData.status,
+      };
+      setCategory(formattedCategory);
+      setLoading(false);
+    } else {
+      setLoading(false);
     }
-  }, [serviceCategoryId, isCartCheckout, filteredCartItems, filteredCartTotalPrice, domainServiceId]);
+  }, [serviceCategoryId, serviceData?._id, isCartCheckout, filteredCartItems, filteredCartTotalPrice, domainServiceId]);
+
+  const loadSavedAddressesList = async () => {
+    try {
+      const raw = await AsyncStorage.getItem('gigiman_saved_addresses');
+      if (raw) {
+        const list = JSON.parse(raw);
+        if (Array.isArray(list) && list.length > 0) {
+          setSavedAddresses(list);
+        }
+      }
+      const res = await getAddressesAPI().catch(() => null);
+      if (res?.data?.addresses && Array.isArray(res.data.addresses) && res.data.addresses.length > 0) {
+        setSavedAddresses(res.data.addresses);
+        await AsyncStorage.setItem('gigiman_saved_addresses', JSON.stringify(res.data.addresses));
+      }
+    } catch (e) {
+      console.log('Error loading saved addresses:', e);
+    }
+  };
 
   useFocusEffect(
     React.useCallback(() => {
-      if (route.params?.selectedAddress) {
+      if (route?.params?.selectedAddress) {
         setSelectedAddress(route.params.selectedAddress);
       }
-    }, [route.params?.selectedAddress])
+      if (!recoveryOnly) loadSavedAddressesList();
+    }, [route?.params?.selectedAddress, recoveryOnly])
   );
+
   useEffect(() => {
-    loadDefaultAddress();
-  }, []);
+    if (!recoveryOnly && !route?.params?.selectedAddress) {
+      loadDefaultAddress();
+    }
+  }, [route?.params?.selectedAddress, recoveryOnly]);
 
   const loadDefaultAddress = async () => {
     try {
+      if (route?.params?.selectedAddress) return;
       const raw = await AsyncStorage.getItem('gigiman_saved_addresses');
-      if (!raw) return;
-
-      const list = JSON.parse(raw);
-      const defaultAddress = list.find((a: any) => a.isDefault);
-
-      if (defaultAddress) {
-        setSelectedAddress(defaultAddress);
+      if (raw) {
+        const list = JSON.parse(raw);
+        if (Array.isArray(list) && list.length > 0) {
+          setSavedAddresses(list);
+          const defaultAddress = list.find((a: any) => a.isDefault) || list[0];
+          if (defaultAddress && (defaultAddress.line1 || defaultAddress.address) && defaultAddress.line1 !== "Current Location") {
+            setSelectedAddress(defaultAddress);
+            return;
+          }
+        }
+      }
+      // If no saved addresses, automatically resolve device GPS location
+      try {
+        setLocatingAddress(true);
+        const location = await getCurrentLocation();
+        const resolvedAddress = await getAddressFromCoords(location.latitude, location.longitude);
+        setSelectedAddress((prev: any) => {
+          if (prev && prev.flatNo) return prev;
+          return {
+            line1: resolvedAddress,
+            address: resolvedAddress,
+            area: resolvedAddress,
+            latitude: location.latitude,
+            longitude: location.longitude,
+          };
+        });
+      } catch (e) {
+        console.log('Silent location detect failed', e);
+      } finally {
+        setLocatingAddress(false);
       }
     } catch (err) {
       console.log('Failed loading address', err);
@@ -212,52 +374,106 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
   const handleUseCurrentLocation = async () => {
     try {
+      setLocatingAddress(true);
       const location = await getCurrentLocation();
-      let resolvedAddress = "Current Location";
-      try {
-        resolvedAddress = await getAddressFromCoords(location.latitude, location.longitude);
-      } catch (e) {
-        console.warn("Geocoding failed:", e);
-      }
+      const resolvedAddress = await getAddressFromCoords(location.latitude, location.longitude);
 
-      setSelectedAddress({
-        line1: "Current Location",
-        latitude: location.latitude,
-        longitude: location.longitude
+      // Navigate to AddEditAddress to add mandatory Flat/House No, Building Name & optional fields
+      navigation.navigate("AddEditAddress", {
+        selectMode: true,
+        initialLocation: {
+          address: resolvedAddress,
+          latitude: location.latitude,
+          longitude: location.longitude,
+        },
+        serviceCategoryId: serviceCategoryId || category?._id,
+        serviceData: category || serviceData,
+        domainServiceId,
+        fromMain,
       });
-
-    } catch (err) {
-      Alert.alert("Location Error", "Unable to get current location");
+    } catch (err: any) {
+      console.warn("Location Error:", err);
+      Alert.alert("Location Error", err?.message || "Unable to get current location. Please ensure location permissions are enabled.");
+    } finally {
+      setLocatingAddress(false);
     }
   };
 
+  const handleSelectSavedAddress = (addr: any) => {
+    setSelectedAddress(addr);
+    setShowAddressModal(false);
+  };
+
+  const handleOpenAddAddress = () => {
+    setShowAddressModal(false);
+    navigation.navigate("AddEditAddress", {
+      selectMode: true,
+      serviceCategoryId: serviceCategoryId || category?._id,
+      serviceData: category || serviceData,
+      domainServiceId,
+      fromMain,
+    });
+  };
+
+  const handleEditAddressItem = (addr: any) => {
+    setShowAddressModal(false);
+    navigation.navigate("AddEditAddress", {
+      selectMode: true,
+      addressId: addr._id || addr.id,
+      address: addr,
+      initialLocation: {
+        address: addr.line1 || addr.address,
+        latitude: addr.latitude || addr.location?.coordinates?.[1],
+        longitude: addr.longitude || addr.location?.coordinates?.[0],
+      },
+      serviceCategoryId: serviceCategoryId || category?._id,
+      serviceData: category || serviceData,
+      domainServiceId,
+      fromMain,
+    });
+  };
+
+
   const loadService = useCallback(async () => {
+    const categoryId = serviceCategoryId || serviceData?._id;
+    if (!categoryId || categoryId === 'undefined' || categoryId === 'null' || categoryId === 'cart') {
+      return;
+    }
     try {
       setLoading(true);
-      const res = await ServiceAPI.getServiceCategoryByIdAPI(serviceCategoryId);
-      setCategory(res.serviceCategory);
+      setCategoryRouteError(undefined);
+      const res = await ServiceAPI.getServiceCategoryByIdAPI(categoryId);
+      const flow = bookingFlow(res?.bookingFlow);
+      if (!flow || !res?.serviceCategory) throw new Error('Booking route unavailable');
+      if (res?.serviceCategory) {
+        setCategory({ ...res.serviceCategory, parentServiceName: res.serviceName, domainService: res.domainServiceId, bookingFlow: flow });
+      }
     } catch (err) {
-      console.error('Load service error:', err);
+      setCategoryRouteError(availabilityError(err));
       if (serviceData) {
         const formattedCategory: ServiceCategory = {
           _id: serviceData._id,
           serviceCategoryName: serviceData.serviceCategoryName || serviceData.name,
-          price: serviceData.price || 0,
+          price: serviceData.offerPrice != null ? serviceData.offerPrice : (serviceData.price || 0),
+          originalPrice: serviceData.originalPrice || serviceData.price,
+          offerPrice: serviceData.offerPrice || serviceData.price,
           durationInMinutes: serviceData.durationInMinutes || 60,
           description: serviceData.description,
-          servicecategoryImage: serviceData.servicecategroyImage || serviceData.serviceImage,
+          servicecategoryImage: serviceData.servicecategoryImage || serviceData.servicecategroyImage || serviceData.serviceImage,
           domainService: serviceData.domainService,
+          status: serviceData.status,
         };
         setCategory(formattedCategory);
       }
     } finally {
       setLoading(false);
     }
-  }, [serviceCategoryId, serviceData]);
+  }, [serviceCategoryId, serviceData, domainServiceId]);
 
   const handleQuantityIncrease = useCallback(() => {
+    if (isV2) return;
     setQuantity((prev) => Math.min(prev + 1, 10));
-  }, []);
+  }, [isV2]);
 
   const handleQuantityDecrease = useCallback(() => {
     setQuantity((prev) => Math.max(prev - 1, 1));
@@ -321,30 +537,155 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     setCouponError('');
   };
 
-  const generateSignature = (orderId: string, paymentId: string) => {
-    const secret = '0L67Y5DD4Ai3Ksr9xgT6bfas';
-    const body = orderId + '|' + paymentId;
-    return CryptoJS.HmacSHA256(body, secret).toString(CryptoJS.enc.Hex);
-  };
-
-  const resetPaymentSheetFields = () => {
-    setCardNumber('');
-    setCardExpiry('');
-    setCardCvv('');
-    setCardName('');
-    setUpiId('');
+  const resetPaymentFields = useCallback(() => {
     setCurrentBookingId(null);
+    setPaymentHtml(null);
+    setPaying(false);
+  }, []);
+
+  const closeV2Payment = useCallback(() => {
+    if (v2Gateway.current) v2Gateway.current.open = false;
+    setShowWebViewModal(false);
+    resetPaymentFields();
+  }, [resetPaymentFields]);
+
+  useEffect(() => {
+    if (!screenActive || checkout.busy) return;
+    const tabs = navigation.getParent();
+    if (!tabs) return;
+    const booking = takeConfirmedCheckout(handedOffCheckout, checkout.attempt, confirmed);
+    if (!booking) return;
+    const item = mapBookingToBookingItem(booking);
+    closeV2Payment();
+    upsertBooking(item, true);
+    void refreshBooking(item._id, true);
+    void refreshBookings();
+    const stack = navigation.getState();
+    const leaveCheckout = stack.index > 0 ? StackActions.popToTop() : StackActions.replace('MainServiceScreen');
+    navigation.dispatch({ ...leaveCheckout, target: stack.key });
+    tabs.navigate('BookingTab', { screen: 'BookingsMain', params: {
+      activeTab: checkoutBookingTab(item.status), checkoutBookingId: item._id,
+    } });
+  }, [screenActive, checkout.busy, checkout.attempt, confirmed, closeV2Payment, navigation, upsertBooking, refreshBooking, refreshBookings]);
+
+  const openV2Payment = async (selection?: Parameters<typeof checkout.run>[1]) => {
+    if (!user?._id || v2Opening.current || v2Gateway.current?.open) return;
+    v2Opening.current = true;
+    try {
+      const result = await checkout.run(selection ? 'start' : 'pay', selection);
+      if (!result || !isActive.current) return;
+      const { order } = result;
+      v2Gateway.current = { owner: user._id, orderId: order.orderId, open: true, received: false };
+      setPaymentHtml(injectRazorpayData({
+        htmlTemplate: razorpayHTML,
+        keyId: order.keyId,
+        orderId: order.orderId,
+        amountPaise: order.amount,
+        currency: order.currency,
+        serviceName: 'Home Helper',
+        serverTotalOnly: true,
+        paymentType: 'FULL',
+      }));
+      setShowPaymentSummarySheet(false);
+      setShowWebViewModal(true);
+    } finally {
+      v2Opening.current = false;
+    }
   };
 
-  const handleWebViewMessage = async (event: any) => {
+  const cancelUnpaidBookingOnPaymentAbort = async (bookingId: string | null, reason: string) => {
+    if (!bookingId) return;
+    try {
+      const res = await BookingAPI.cancelBooking(bookingId, reason);
+      if (socket && socket.connected) {
+        socket.emit("user-cancel-booking", {
+          bookingId,
+          reason,
+          cancelReason: reason,
+        });
+      }
+      cancelBooking(bookingId, reason);
+      if (res?.booking) {
+        updateBookingItem(bookingId, mapBookingToBookingItem(res.booking));
+      }
+    } catch (err) {
+      console.warn("Payment abort booking cancel API error:", err);
+      if (socket && socket.connected) {
+        socket.emit("user-cancel-booking", {
+          bookingId,
+          reason,
+          cancelReason: reason,
+        });
+      }
+      cancelBooking(bookingId, reason);
+    }
+  };
+
+  const handleCloseRazorpayModal = () => {
+    if (v2Gateway.current) {
+      closeV2Payment();
+      void checkout.run('recover');
+      return;
+    }
+    Alert.alert(
+      "Cancel Payment?",
+      "Closing the payment screen will cancel your booking request.",
+      [
+        { text: "Continue Payment", style: "cancel" },
+        {
+          text: "Cancel Booking",
+          style: "destructive",
+          onPress: () => {
+            const bookingIdToCancel = currentBookingId;
+            setShowWebViewModal(false);
+            resetPaymentFields();
+            void cancelUnpaidBookingOnPaymentAbort(
+              bookingIdToCancel,
+              "Payment not completed (checkout closed by user)"
+            );
+          }
+        }
+      ]
+    );
+  };
+
+  const handleWebViewMessage = async (event: any, gateway: typeof v2Gateway.current) => {
+    if (gateway) {
+      if (gateway !== v2Gateway.current || gateway.owner !== user?._id || gateway.received) return;
+      const evidence = readPaymentMessage(event.nativeEvent.data, gateway.orderId);
+      if (!evidence) return;
+      if (evidence === 'dismissed') {
+        if (!gateway.open) return;
+        closeV2Payment();
+        void checkout.run('recover');
+        return;
+      }
+      gateway.received = true;
+      closeV2Payment();
+      await checkout.run('verify', undefined, evidence);
+      return;
+    }
     try {
       const data = JSON.parse(event.nativeEvent.data);
 
       if (!data.success) {
-        Alert.alert("Payment Cancelled", data.reason === "dismissed" ? "Payment was cancelled by user" : "Payment failed");
+        const rawReason = typeof data.reason === "string" ? data.reason.trim() : "";
+        const isDismissed = rawReason === "dismissed";
+        const cancelReason = isDismissed
+          ? "Payment not completed (cancelled in Razorpay checkout)"
+          : rawReason
+            ? `Payment failed: ${rawReason}`
+            : "Payment not completed";
+        const bookingIdToCancel = currentBookingId;
+        Alert.alert(
+          "Payment Cancelled",
+          isDismissed
+            ? "Payment was cancelled before completion. Your booking has been cancelled."
+            : cancelReason
+        );
         setShowWebViewModal(false);
-        setPaymentHtml(null);
-        setPaying(false);
+        resetPaymentFields();
+        await cancelUnpaidBookingOnPaymentAbort(bookingIdToCancel, cancelReason);
         return;
       }
 
@@ -397,9 +738,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         }
 
         setShowWebViewModal(false);
-        setPaymentHtml(null);
-        setShowPaymentSheet(false);
-        resetPaymentSheetFields();
+        resetPaymentFields();
 
         if (isScheduled) {
           navigation.navigate("BookingTab", {
@@ -415,49 +754,28 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       } else {
         throw new Error(successRes.data?.message || "Failed to confirm payment on backend");
       }
-    } catch (err: any) {
-      console.error('Error in handleWebViewMessage:', err);
-      Alert.alert('Payment Error', err?.message || 'Failed to verify transaction');
+    } catch {
+      const id = currentBookingId;
+      if (id) void refreshBooking(id, true);
+      Alert.alert('Payment status', 'Check your booking for the latest payment status before trying again.', [
+        { text: 'Close', style: 'cancel' },
+        ...(id ? [{
+          text: 'View booking',
+          onPress: () => navigation.navigate('BookingTab', { screen: 'BookingDetails', params: { bookingId: id } } as any),
+        }] : []),
+      ]);
       setShowWebViewModal(false);
-      setPaymentHtml(null);
-      setPaying(false);
+      resetPaymentFields();
     }
   };
 
-  const handleSimulatedPayment = async () => {
-    if (!currentBookingId || !category) return;
-
-    try {
-      setPaying(true);
-
-      // Create order via backend (include convenienceFee so the Razorpay order amount matches the UI)
-      const response = await apiClient.post(`/booking/createorder/${currentBookingId}`, { paymentType, convenienceFee });
-      const { keyId, orderId, amount } = response.data;
-
-      // Inject details into local HTML
-      const html = injectRazorpayData({
-        htmlTemplate: razorpayHTML,
-        keyId,
-        amountPaise: amount,
-        orderId,
-        prefillName: user?.fullName,
-        prefillEmail: user?.email,
-        prefillContact: user?.phone,
-      });
-
-      setPaymentHtml(html);
-      setShowWebViewModal(true);
-    } catch (err: any) {
-      console.error('Payment error:', err);
-      Alert.alert(
-        'Payment Failed',
-        err?.response?.data?.message || err.message || 'Payment process failed. Please try again.'
-      );
-      setPaying(false);
+  const handleBookNow = async () => {
+    if (booking || paying || checkout.busy || confirmed || handedOffCheckout.current || v2Opening.current) return;
+    if (!checkout.ready || checkout.attempt) {
+      Alert.alert('Checkout status', 'Check the saved checkout before starting another booking.');
+      return;
     }
-  };
-
-  const handleBookNow = useCallback(async () => {
+    if (blockNewBooking()) return;
     const isRegionAllowedLocal = 
       user?.isRegionAllowed !== false && 
       user?.regionAllowed !== false && 
@@ -484,7 +802,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       return;
     }
 
-    if (bookingMode === 'schedule') {
+    if (!routeReady) {
+      Alert.alert('Booking unavailable', 'Could not check booking options. Please try again.');
+      return;
+    }
+
+    if (!isV2 && bookingMode === 'schedule') {
       if (!selectedDate || !selectedTime) {
         Alert.alert(
           'Schedule Required',
@@ -508,26 +831,117 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       }
     }
 
+    if (!selectedAddress || !selectedAddress.flatNo || !selectedAddress.apartmentName) {
+      Alert.alert(
+        "Address Details Required",
+        "Please add your House/Flat No. and Building Name to complete your booking address.",
+        [
+          {
+            text: "Add Details",
+            onPress: () => {
+              navigation.navigate("AddEditAddress", {
+                selectMode: true,
+                address: selectedAddress,
+                initialLocation: selectedAddress ? {
+                  address: selectedAddress.line1 || selectedAddress.address,
+                  latitude: selectedAddress.latitude,
+                  longitude: selectedAddress.longitude,
+                } : undefined,
+                serviceCategoryId: serviceCategoryId || category?._id,
+                serviceData: category || serviceData,
+                domainServiceId,
+                fromMain,
+              });
+            }
+          },
+          { text: "Cancel", style: "cancel" }
+        ]
+      );
+      return;
+    }
+
+      if (isV2) {
+        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const date = availability.date;
+        if (!packageId || !selectedStart || availability.state !== 'ready' ||
+          (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6))) {
+          clearV2Slot();
+          Alert.alert('Select a time', 'Choose an available Home Helper start time.');
+          return;
+        }
+        if (isCartCheckout && (filteredCartItems.length !== 1 || cartPackage?.quantity !== 1 || !cartPackage._id)) {
+          Alert.alert('Check your cart', 'Select exactly one Home Helper package at quantity one.');
+          return;
+        }
+        if (quantity !== 1 || (!isCartCheckout && !category.serviceCategoryName)) {
+          Alert.alert('Check booking details', 'Select one package and a valid service address.');
+          return;
+        }
+      }
+
+      setShowPaymentSummarySheet(true);
+    };
+
+  const handleConfirmAndPay = async () => {
+    if (booking || paying || checkout.busy || v2Opening.current || !category || !user?._id || !selectedAddress) return;
+    if (blockNewBooking()) {
+      setShowPaymentSummarySheet(false);
+      return;
+    }
+
     try {
       setBooking(true);
 
-      let coordinates;
-      let addressText;
+      const coordinates = [
+        selectedAddress.longitude,
+        selectedAddress.latitude,
+      ];
 
-      if (selectedAddress) {
-        coordinates = [
-          selectedAddress.longitude,
-          selectedAddress.latitude,
-        ];
-        addressText = selectedAddress.line1;
-      } else {
-        const location = await getCurrentLocation();
-        coordinates = [location.longitude, location.latitude];
-        try {
-          addressText = await getAddressFromCoords(location.latitude, location.longitude);
-        } catch {
-          addressText = "Current Location";
+      const addressParts = [
+        selectedAddress.flatNo ? `Flat/House ${selectedAddress.flatNo}` : null,
+        selectedAddress.floor ? `Floor ${selectedAddress.floor}` : null,
+        selectedAddress.apartmentName || null,
+        selectedAddress.landmark ? `Near ${selectedAddress.landmark}` : null,
+        selectedAddress.area || selectedAddress.line1 || selectedAddress.address,
+      ].filter(Boolean);
+
+      const addressText = addressParts.length > 0 ? addressParts.join(", ") : (selectedAddress.line1 || selectedAddress.address);
+
+      if (isV2) {
+        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const date = availability.date;
+        if (!packageId || !selectedStart || availability.state !== 'ready' ||
+          (istDate(0, Date.parse(selectedStart)) !== date || (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6)))) {
+          clearV2Slot();
+          Alert.alert('Select a time', 'Choose an available Home Helper start time.');
+          return;
         }
+        if (isCartCheckout && (filteredCartItems.length !== 1 || cartPackage?.quantity !== 1 || !cartPackage._id)) {
+          Alert.alert('Check your cart', 'Select exactly one Home Helper package at quantity one.');
+          return;
+        }
+        if (quantity !== 1 || !addressText || (!isCartCheckout && !category.serviceCategoryName)) {
+          Alert.alert('Check booking details', 'Select one package and a valid service address.');
+          return;
+        }
+        await openV2Payment({
+          query: { region: availability.region, serviceCategoryId: packageId, mode, date },
+          cartLineId: isCartCheckout ? cartPackage?._id : undefined,
+          request: checkoutRequest({
+            address: addressText,
+            coordinates: Number.isFinite(longitude) && Number.isFinite(latitude) ? [longitude, latitude] : undefined,
+            addressTitle: selectedAddress.title || '',
+            addressDetails: {
+              flatNo: selectedAddress.flatNo, floor: selectedAddress.floor || '',
+              apartmentName: selectedAddress.apartmentName, landmark: selectedAddress.landmark || '',
+              area: selectedAddress.area || selectedAddress.line1 || selectedAddress.address || '',
+              receiverPhone: selectedAddress.receiverPhone || '', receiverName: selectedAddress.receiverName || '',
+              title: selectedAddress.title || '',
+            },
+            couponCode: appliedCoupon?.code,
+          }, mode, selectedStart, isCartCheckout ? undefined : category.serviceCategoryName, domainServiceId, packageId),
+        });
+        return;
       }
 
       const scheduleDateTime =
@@ -544,10 +958,24 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       const payload: any = {
         userId: user._id,
         address: addressText,
+        addressTitle: selectedAddress?.title || "",
+        addressDetails: selectedAddress ? {
+          flatNo: selectedAddress.flatNo || "",
+          floor: selectedAddress.floor || "",
+          apartmentName: selectedAddress.apartmentName || "",
+          landmark: selectedAddress.landmark || "",
+          area: selectedAddress.area || selectedAddress.line1 || selectedAddress.address || "",
+          receiverPhone: selectedAddress.receiverPhone || "",
+          receiverName: selectedAddress.receiverName || "",
+          title: selectedAddress.title || "",
+        } : undefined,
         coordinates: coordinates,
         paymentType: paymentType,
         convenienceFee: convenienceFee,
+        slotId: selectedSlotId || undefined,
+        slotLabel: selectedSlotLabel || undefined,
       };
+
 
       if (!isCartCheckout) {
         payload.serviceCategoryName = category.serviceCategoryName;
@@ -582,9 +1010,33 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
       const bookingPrice = isCartCheckout ? filteredCartTotalPrice : (category.price * quantity);
 
-      // Open simulated payment sheet
+      v2Gateway.current = null;
       setCurrentBookingId(bookingId);
-      setShowPaymentSheet(true);
+
+      // Directly create Razorpay order and open checkout
+      setPaying(true);
+      const orderRes = await apiClient.post(`/booking/createorder/${bookingId}`, { paymentType, convenienceFee });
+      const { keyId, orderId, amount } = orderRes.data;
+
+      const html = injectRazorpayData({
+        htmlTemplate: razorpayHTML,
+        keyId,
+        amountPaise: amount,
+        orderId,
+        serviceName: isCartCheckout ? "Cart Checkout" : category.serviceCategoryName,
+        itemTotal: bookingPrice,
+        convenienceFee: convenienceFee,
+        discountAmount: discountAmount,
+        paymentType: paymentType,
+        description: `${isCartCheckout ? "Cart Booking" : category.serviceCategoryName} (Convenience Fee: ₹${convenienceFee})`,
+        prefillName: user?.fullName,
+        prefillEmail: user?.email,
+        prefillContact: user?.phone,
+      });
+
+      setPaymentHtml(html);
+      setShowPaymentSummarySheet(false);
+      setShowWebViewModal(true);
     } catch (err: any) {
       console.error('Booking error:', err);
       let errorMsg = 'Please try again';
@@ -601,16 +1053,102 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         'Booking Failed',
         errorMsg
       );
+      setPaying(false);
     } finally {
       setBooking(false);
     }
-  }, [user, category, bookingMode, selectedDate, selectedTime, quantity, appliedCoupon, navigation, upsertBooking, paymentType, selectedAddress]);
+  };
 
   const handleBack = useCallback(() => {
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+    } else {
+      navigation.navigate('MainServiceScreen');
+    }
+  }, [navigation]);
 
-    navigation.goBack();
+  const gatewaySession = v2Gateway.current;
+  const paymentModal = (
+      <Modal
+        visible={showWebViewModal}
+        animationType="slide"
+        transparent={false}
+        onRequestClose={handleCloseRazorpayModal}
+      >
+        <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
+          <View style={{
+            flexDirection: 'row',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            paddingHorizontal: 16,
+            paddingTop: Platform.OS === 'android' ? (StatusBar.currentHeight || 28) + 8 : (insets.top || 16) + 8,
+            paddingBottom: 14,
+            backgroundColor: '#ffffff',
+            borderBottomWidth: 1,
+            borderBottomColor: '#e2e8f0'
+          }}>
+            <AppText weight="bold" size="body" style={{ color: '#0F172A', fontSize: 16 }}>Secure Razorpay Checkout</AppText>
+            <TouchableOpacity
+              onPress={handleCloseRazorpayModal}
+              style={{ padding: 6 }}
+            >
+              <Ionicons name="close" size={24} color="#0F172A" />
+            </TouchableOpacity>
+          </View>
+          {paymentHtml && (
+            <WebView
+              originWhitelist={["*"]}
+              source={{ html: paymentHtml, baseUrl: "https://api.razorpay.com" }}
+              javaScriptEnabled={true}
+              domStorageEnabled={true}
+              onMessage={event => { void handleWebViewMessage(event, gatewaySession); }}
+              onShouldStartLoadWithRequest={handlePaymentShouldStartLoadWithRequest}
+              javaScriptCanOpenWindowsAutomatically={true}
+              setSupportMultipleWindows={false}
+              allowsInlineMediaPlayback={true}
+              mediaPlaybackRequiresUserAction={false}
+              sharedCookiesEnabled={true}
+              thirdPartyCookiesEnabled={true}
+              mixedContentMode="always"
+              startInLoadingState={true}
+              renderLoading={() => (
+                <View style={{ ...StyleSheet.absoluteFillObject, justifyContent: "center", alignItems: "center", backgroundColor: '#ffffff' }}>
+                  <ActivityIndicator size="large" color="#f97316" />
+                </View>
+              )}
+            />
+          )}
+        </View>
+      </Modal>
+  );
 
-  }, [fromMain, navigation]);
+  const checkoutPanel = !confirmed && (recoveryOnly || checkout.attempt || checkout.error) && (
+    <CheckoutPanel
+      attempt={checkout.attempt}
+      booking={checkout.booking}
+      busy={checkout.busy}
+      error={checkout.error}
+      onRefresh={() => { void checkout.run('recover'); }}
+      onPay={() => { void openV2Payment(); }}
+      onCancel={() => Alert.alert('Request cancellation?', 'Your payment status will be checked before cancellation completes.', [
+        { text: 'Keep booking', style: 'cancel' },
+        { text: 'Request cancellation', onPress: () => { void checkout.run('cancel'); } },
+      ])}
+      onDetails={serverBooking => {
+        upsertBooking(mapBookingToBookingItem(serverBooking));
+        navigation.navigate('BookingTab', { screen: 'BookingDetails', params: { bookingId: serverBooking._id } });
+      }}
+      onAcknowledge={() => { void checkout.run('acknowledge'); }}
+    />
+  );
+
+  if (recoveryOnly) return (
+    <View style={[styles.safe, { paddingTop: safeTop, paddingBottom: safeBottom }]}>
+      <AppHeader showBack onBackPress={handleBack} title="Home Helper Checkout" />
+      <ScrollView>{checkoutPanel}</ScrollView>
+      {paymentModal}
+    </View>
+  );
 
   // Loading state
   if (loading) {
@@ -618,7 +1156,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       <View
         style={[
           styles.safe,
-          { paddingTop: Platform.OS === 'android' ? insets.top : 0 },
+          { paddingTop: safeTop },
         ]}
       >
         <AppHeader showBack onBackPress={handleBack} title="Service Details" />
@@ -638,7 +1176,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       <View
         style={[
           styles.safe,
-          { paddingTop: Platform.OS === 'android' ? insets.top : 0 },
+          { paddingTop: safeTop },
         ]}
       >
         <AppHeader showBack onBackPress={handleBack} title="Service Details" />
@@ -650,11 +1188,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             style={styles.errorIcon}
           />
           <AppText weight="bold" size="h3" color="danger" style={styles.errorTitle}>
-            Service Not Found
+            {categoryRouteError ? 'Service temporarily unavailable' : 'Service Not Found'}
           </AppText>
           <AppText size="body" color="textMuted" style={styles.errorMessage}>
-            The service you're looking for is no longer available
+            {categoryRouteError || 'The service you’re looking for is no longer available.'}
           </AppText>
+          {categoryRouteError && <AppButton title="Try again" onPress={loadService} />}
         </View>
       </View>
     );
@@ -665,12 +1204,22 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     : require('../../assets/images/SampleService.png');
 
   const totalPrice = isCartCheckout ? filteredCartTotalPrice : (category.price * quantity);
+  const totalOriginalPrice = isCartCheckout
+    ? filteredCartItems.reduce((sum, item) => {
+        const itemOrig = (item.originalPrice != null && Number(item.originalPrice) > Number(item.price))
+          ? Number(item.originalPrice)
+          : Math.round((Number(item.price) * 1.35) / 10) * 10;
+        return sum + (itemOrig * item.quantity);
+      }, 0)
+    : ((category.originalPrice != null && Number(category.originalPrice) > Number(category.price))
+        ? Number(category.originalPrice) * quantity
+        : Math.round((Number(category.price) * 1.35) / 10) * 10 * quantity);
 
   return (
     <View
       style={[
         styles.safe,
-        { paddingTop: Platform.OS === 'android' ? insets.top : 0 },
+        { paddingTop: safeTop, paddingLeft: insets.left, paddingRight: insets.right },
       ]}
     >
       <AppHeader showBack onBackPress={handleBack} title={isCartCheckout ? "Checkout" : "Service Details"} />
@@ -680,6 +1229,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
+        {checkoutPanel}
         {isComingSoon(category?.status) && (
           <Animated.View
             entering={FadeInDown.duration(400)}
@@ -688,8 +1238,9 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
               borderColor: '#FFEDD5',
               borderWidth: 1,
               borderRadius: 12,
-              padding: 16,
-              marginBottom: 16,
+              padding: 12,
+              marginHorizontal: 16,
+              marginBottom: 12,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 12,
@@ -718,9 +1269,16 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
                 <AppText weight="medium" style={{ flex: 1, color: theme.colors.text }}>
                   {item.serviceCategoryName} {item.quantity > 1 ? `(x${item.quantity})` : ''}
                 </AppText>
-                <AppText weight="bold" style={{ color: theme.colors.text }}>
-                  ₹{item.price * item.quantity}
-                </AppText>
+                <View style={{ alignItems: 'flex-end' }}>
+                  <AppText weight="bold" style={{ color: theme.colors.text }}>
+                    ₹{item.price * item.quantity}
+                  </AppText>
+                  {item.originalPrice != null && Number(item.originalPrice) > Number(item.price) && (
+                    <AppText size="caption" color="textMuted" style={{ textDecorationLine: 'line-through' }}>
+                      ₹{Number(item.originalPrice) * item.quantity}
+                    </AppText>
+                  )}
+                </View>
               </View>
             ))}
           </Animated.View>
@@ -737,9 +1295,51 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
               <ServiceHeader
                 name={category.serviceCategoryName}
                 price={category.price}
+                originalPrice={category.originalPrice}
+                offerPrice={category.offerPrice}
                 duration={category.durationInMinutes}
               />
             </Animated.View>
+
+            {/* Special Offer Alert Banner */}
+            {category && (
+              (() => {
+                const currentPrice = category.offerPrice != null ? Number(category.offerPrice) : Number(category.price || 0);
+                const origPrice = (category.originalPrice != null && Number(category.originalPrice) > currentPrice)
+                  ? Number(category.originalPrice)
+                  : Math.round((currentPrice * 1.35) / 10) * 10;
+                const hasDiscount = origPrice > currentPrice;
+                const discountPercent = hasDiscount ? Math.round(((origPrice - currentPrice) / origPrice) * 100) : 0;
+
+                if (!hasDiscount) return null;
+
+                return (
+                  <Animated.View entering={FadeInDown.delay(150).duration(400)} style={styles.offerBannerCard}>
+                    <View style={styles.offerBannerLeft}>
+                      <Ionicons name="pricetag" size={20} color="#16A34A" />
+                      <View style={{ marginLeft: 10, flex: 1 }}>
+                        <AppText weight="bold" style={{ color: "#166534", fontSize: 13 }}>
+                          Special Offer Available!
+                        </AppText>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 4, marginTop: 2 }}>
+                          <AppText size="small" weight="bold" style={{ color: "#15803D" }}>
+                            Offer: ₹{currentPrice}
+                          </AppText>
+                          <AppText size="small" style={{ color: "#166534", textDecorationLine: "line-through" }}>
+                            Original: ₹{origPrice}
+                          </AppText>
+                        </View>
+                      </View>
+                    </View>
+                    <View style={styles.offerBannerBadge}>
+                      <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 11 }}>
+                        {discountPercent}% OFF
+                      </AppText>
+                    </View>
+                  </Animated.View>
+                );
+              })()
+            )}
 
             {/* Service Description */}
             {category.description && (
@@ -760,61 +1360,162 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           </>
         )}
 
-        <View style={styles.locationCard}>
-          <Ionicons name="location-outline" size={20} color={theme.colors.primary} />
-
-          <View style={{ flex: 1, marginLeft: 10 }}>
-            <AppText weight="bold">Service Location</AppText>
-
-            <AppText size="small" color="textMuted">
-              {selectedAddress?.line1 ?? "Select address"}
-            </AppText>
+        {/* SERVICE LOCATION SELECTOR CARD */}
+        <TouchableOpacity
+          style={styles.locationCard}
+          onPress={() => setShowAddressModal(true)}
+          activeOpacity={0.88}
+        >
+          <View style={[styles.locationIconCircle, { backgroundColor: theme.colors.primary + '18' }]}>
+            <Ionicons name="location-sharp" size={18} color={theme.dark ? theme.colors.primaryDark : theme.colors.primary} />
           </View>
 
-          <AppText
-            weight="bold"
-            style={{ color: theme.colors.primary, marginRight: 12 }}
-            onPress={handleUseCurrentLocation}
-          >
-            Use Current
-          </AppText>
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 4 }}>
+              <AppText weight="bold" style={{ fontSize: 14 }}>Service Location</AppText>
+              {selectedAddress?.title ? (
+                <View style={{ backgroundColor: theme.colors.primary + '20', paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 }}>
+                  <AppText weight="bold" style={{ color: theme.dark ? theme.colors.text : theme.colors.primary, fontSize: 10, textTransform: 'uppercase' }}>
+                    {selectedAddress.title}
+                  </AppText>
+                </View>
+              ) : null}
+            </View>
 
-          <AppText
-            weight="bold"
-            style={{ color: theme.colors.primary }}
-            onPress={() => navigation.navigate("ProfileTab", { screen: "SavedAddressesScreen", params: { selectMode: true } } as any)}
-          >
-            Change
-          </AppText>
-        </View>
+            {locatingAddress ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                <ActivityIndicator size="small" color={theme.colors.primary} />
+                <AppText size="small" style={{ color: theme.colors.primary }}>
+                  Detecting current location...
+                </AppText>
+              </View>
+            ) : selectedAddress ? (
+              <View style={{ marginTop: 3 }}>
+                {selectedAddress.flatNo || selectedAddress.apartmentName ? (
+                  <>
+                    <AppText size="small" weight="bold" numberOfLines={1} style={{ color: theme.colors.text }}>
+                      {[selectedAddress.flatNo ? `Flat/House ${selectedAddress.flatNo}` : '', selectedAddress.apartmentName].filter(Boolean).join(', ')}
+                    </AppText>
+                    <AppText size="caption" color="textMuted" numberOfLines={1} style={{ marginTop: 1 }}>
+                      {selectedAddress.landmark ? `Near ${selectedAddress.landmark}, ` : ''}{selectedAddress.area || selectedAddress.line1 || selectedAddress.address}
+                    </AppText>
+                  </>
+                ) : (
+                  <>
+                    <AppText size="small" color="textMuted" numberOfLines={1}>
+                      {selectedAddress.line1 || selectedAddress.address || "Current Location"}
+                    </AppText>
+                    <AppText size="caption" style={{ color: '#EA580C', fontWeight: '600', marginTop: 2 }}>
+                      ⚠️ Tap to add Flat & Building number
+                    </AppText>
+                  </>
+                )}
+              </View>
+            ) : (
+              <AppText size="small" color="textMuted" numberOfLines={1} style={{ marginTop: 2 }}>
+                Tap to select or add address
+              </AppText>
+            )}
+          </View>
+
+          <View style={styles.changeActionBtn}>
+            <AppText weight="semibold" style={{ color: theme.dark ? theme.colors.text : theme.colors.primary, fontSize: 12 }}>
+              Change
+            </AppText>
+            <Ionicons name="chevron-forward" size={14} color={theme.dark ? theme.colors.text : theme.colors.primary} />
+          </View>
+        </TouchableOpacity>
+
 
         {/* Booking Mode Selector */}
         <Animated.View entering={FadeInDown.delay(400).duration(400)}>
           <BookingModeSelector
             selectedMode={bookingMode}
-            onModeChange={(mode: 'now' | 'schedule') => {
-              setBookingMode(mode);
-              setSelectedDate(null);
-              setSelectedTime(null);
+            onModeChange={(mode: 'now' | 'schedule' | 'recurring') => {
+              if (mode === 'recurring') {
+                if (!routeReady || isV2) {
+                  Alert.alert('Recurring booking unavailable', isV2 ? 'Choose Book Now or Schedule Later for Home Helper.' : 'Could not check booking options. Please try again.');
+                  return;
+                }
+                const targetService: any = category || serviceData;
+                const actualPrice = targetService?.offerPrice != null 
+                  ? Number(targetService.offerPrice)
+                  : (targetService?.price != null ? Number(targetService.price) : 499);
+                
+                const serviceToUse = {
+                  id: targetService?._id || targetService?.id || serviceCategoryId || '1',
+                  name: targetService?.serviceCategoryName || targetService?.name || 'Service',
+                  icon: 'sparkles-outline',
+                  description: targetService?.description || '',
+                  pricePerVisit: actualPrice,
+                };
+                
+                const store = useRecurringStore.getState();
+                store.resetDraft();
+                store.updateDraft({ service: serviceToUse });
+                
+                navigation.navigate('RecurringBooking', {
+                  fromServiceBooking: true,
+                  serviceCategoryId: serviceCategoryId || targetService?._id,
+                  serviceData: {
+                    ...targetService,
+                    _id: serviceToUse.id,
+                    serviceCategoryName: serviceToUse.name,
+                    price: actualPrice,
+                    offerPrice: actualPrice,
+                    description: serviceToUse.description,
+                  },
+                  domainServiceId,
+                  fromMain,
+                });
+              } else {
+                setBookingMode(mode);
+                setV2Day(undefined);
+                setV2Selection(undefined);
+                setSelectedDate(null);
+                setSelectedTime(null);
+              }
             }}
           />
         </Animated.View>
 
         {/* Schedule Selector - Conditional */}
-        {bookingMode === 'schedule' && (
+        {(bookingMode === 'schedule' || bookingMode === 'now') && (
           <Animated.View entering={FadeInDown.duration(400)}>
-            <ScheduleSelector
+            {!routeReady ? (
+              <TouchableOpacity disabled={!routeError} onPress={() => {
+                if (isCartCheckout) { setCartRouting(undefined); setRoutingRetry(value => value + 1); }
+                else void loadService();
+              }}>
+                <AppText>{routeError || 'Checking booking options…'}</AppText>
+              </TouchableOpacity>
+            ) : <ScheduleSelector
+              isInstant={bookingMode === 'now'}
+              homeHelper={isV2 ? {
+                date: availability.date, selectedStart, slots: availability.slots,
+                state: availability.state, error: availability.error,
+                canCheck: availability.canCheck, refresh: availability.refresh,
+                select: start => setV2Selection({ key: availability.queryKey, start }),
+              } : undefined}
+              serviceCategoryId={serviceCategoryId || category?._id}
+              domainServiceId={domainServiceId || (typeof category?.domainService === 'string' ? category.domainService : (category?.domainService as any)?._id?.toString() || '')}
               selectedDate={selectedDate}
               selectedTime={selectedTime}
               onDatePress={() => setShowCalendar(true)}
               onTimePress={() => setShowTimePicker(true)}
-            />
+              onSelectSlot={(date: Date, time: Date, slotId: string, slotLabel: string) => {
+                setSelectedDate(date);
+                setSelectedTime(time);
+                if (slotId) setSelectedSlotId(slotId);
+                if (slotLabel) setSelectedSlotLabel(slotLabel);
+              }}
+            />}
           </Animated.View>
         )}
 
         {/* Payment Options Section */}
         <Animated.View entering={FadeInDown.delay(500).duration(400)} style={styles.paymentOptionsCard}>
-          <AppText weight="bold" style={{ marginBottom: 12 }}>Payment Options</AppText>
+          <AppText weight="bold" style={{ marginBottom: 8 }}>Payment Options</AppText>
 
           <TouchableOpacity
             style={[
@@ -826,15 +1527,23 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           >
             <Ionicons
               name={paymentType === 'FULL' ? 'radio-button-on' : 'radio-button-off'}
-              size={20}
-              color={paymentType === 'FULL' ? theme.colors.primary : theme.colors.textMuted}
+              size={18}
+              color={paymentType === 'FULL' ? (theme.dark ? theme.colors.primaryDark : theme.colors.primary) : theme.colors.textMuted}
             />
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <AppText weight="bold">Pay Full Amount</AppText>
-              <AppText size="small" color="textMuted">Pay ₹{totalPrice - discountAmount} online now</AppText>
+            <View style={{ flex: 1, gap: 2 }}>
+              <AppText weight="semibold" size="small">Pay Amount</AppText>
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', gap: 6 }}>
+                <AppText size="small" color="textMuted" style={{ flexShrink: 1 }}>Pay <AppText size="small" weight="bold" style={styles.paymentAmount}>₹{totalPrice - discountAmount}</AppText> online now</AppText>
+                {totalOriginalPrice > (totalPrice - discountAmount) && (
+                  <AppText size="caption" color="textMuted" style={{ textDecorationLine: 'line-through' }}>
+                    ₹{totalOriginalPrice}
+                  </AppText>
+                )}
+              </View>
             </View>
           </TouchableOpacity>
 
+          {/*
           <TouchableOpacity
             style={[
               styles.paymentOptionRow,
@@ -845,153 +1554,145 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           >
             <Ionicons
               name={paymentType === 'ADVANCE' ? 'radio-button-on' : 'radio-button-off'}
-              size={20}
-              color={paymentType === 'ADVANCE' ? theme.colors.primary : theme.colors.textMuted}
+              size={18}
+              color={paymentType === 'ADVANCE' ? (theme.dark ? theme.colors.primaryDark : theme.colors.primary) : theme.colors.textMuted}
             />
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <AppText weight="bold">Pay 18% Advance Amount</AppText>
+            
+            <View style={{ flex: 1, gap: 2 }}>
+              <AppText weight="semibold" size="small">Pay 18% Advance Amount</AppText>
               <AppText size="small" color="textMuted">
-                Pay ₹{Math.round((totalPrice - discountAmount) * 0.18)} now, remaining ₹{Math.round((totalPrice - discountAmount) * 0.82) + convenienceFee} collected after completion
+                Pay <AppText size="small" weight="bold" style={styles.paymentAmount}>₹{Math.round((totalPrice - discountAmount) * 0.18)}</AppText> now, remaining <AppText size="small" weight="semibold" style={styles.paymentAmount}>₹{Math.round((totalPrice - discountAmount) * 0.82) + convenienceFee}</AppText> collected after completion
               </AppText>
             </View>
-          </TouchableOpacity>
+            
+          </TouchableOpacity>  */}
         </Animated.View>
+        
 
-        {/* Bill Details Card */}
-        <Animated.View entering={FadeInDown.delay(550).duration(400)} style={styles.billDetailsCard}>
-          <AppText weight="bold" style={{ marginBottom: 12 }}>Bill Details</AppText>
 
-          <View style={styles.billRow}>
-            <AppText color="textMuted">Item Total</AppText>
-            <AppText weight="semibold">₹{totalPrice}</AppText>
-          </View>
-
-          {discountAmount > 0 && (
-            <View style={styles.billRow}>
-              <AppText style={{ color: theme.colors.success }}>Discount</AppText>
-              <AppText weight="semibold" style={{ color: theme.colors.success }}>-₹{discountAmount}</AppText>
-            </View>
-          )}
-
-          <View style={{ height: 1, backgroundColor: theme.colors.border, marginVertical: 12 }} />
-
-          <View style={styles.billRow}>
-            <AppText weight="bold">Total Price</AppText>
-            <AppText weight="bold" size="body">₹{totalPrice - discountAmount}</AppText>
-          </View>
-        </Animated.View>
 
         {/* Spacer */}
         <View style={styles.spacer} />
-      </ScrollView>
 
-      {/* Fixed Bottom Action Bar */}
-      <View style={[styles.bottomBar, { paddingBottom: insets.bottom + 8 }]}>
+        {/* Bottom Action Bar */}
+        <View style={[styles.bottomBar, { paddingBottom: safeBottom }]}>
 
-        {/* Coupon Input Section */}
-        <View style={styles.couponSection}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
-            <Ionicons name="pricetag-outline" size={20} color={theme.colors.primary} style={{ marginRight: 8 }} />
-            {appliedCoupon ? (
-              <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                <AppText weight="bold" style={{ color: theme.colors.success }}>{appliedCoupon.code} Applied</AppText>
-                <TouchableOpacity onPress={removeCoupon} style={{ padding: 4 }}>
-                  <Ionicons name="close-circle" size={20} color={theme.colors.danger} />
-                </TouchableOpacity>
-              </View>
-            ) : (
-              <View style={styles.couponInputContainer}>
-                <TextInput
-                  style={styles.couponInput}
-                  placeholder="Enter Coupon Code"
-                  placeholderTextColor={theme.colors.textMuted}
-                  value={couponCode}
-                  onChangeText={(text) => {
-                    setCouponCode(text.toUpperCase());
-                    setCouponError('');
-                  }}
-                  autoCapitalize="characters"
-                />
-                <TouchableOpacity
-                  style={styles.applyButton}
-                  onPress={applyCoupon}
-                  disabled={couponLoading || !couponCode.trim()}
-                >
-                  {couponLoading ? (
-                    <ActivityIndicator size="small" color="#fff" />
-                  ) : (
-                    <AppText weight="bold" style={{ color: '#fff', fontSize: 12 }}>APPLY</AppText>
-                  )}
-                </TouchableOpacity>
-              </View>
-            )}
-          </View>
-          {couponError ? (
-            <AppText size="small" color="danger" style={{ marginTop: 4 }}>{couponError}</AppText>
-          ) : null}
-        </View>
-
-        <View style={styles.priceDisplay}>
-          <AppText size="body" color="textMuted">
-            {paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
-          </AppText>
-          <View style={{ alignItems: 'flex-end' }}>
-            {discountAmount > 0 ? (
-              <AppText
-                size="small"
-                style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
-              >
-                ₹{totalPrice}
-              </AppText>
+          {/* Coupon Input Section */}
+          <View style={styles.couponSection}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+              <Ionicons name="pricetag-outline" size={20} color={theme.colors.primary} style={{ marginRight: 8 }} />
+              {appliedCoupon ? (
+                <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <AppText weight="bold" style={{ color: theme.colors.success }}>{appliedCoupon.code} Applied</AppText>
+                  <TouchableOpacity onPress={removeCoupon} style={{ padding: 4 }}>
+                    <Ionicons name="close-circle" size={20} color={theme.colors.danger} />
+                  </TouchableOpacity>
+                </View>
+              ) : (
+                <View style={styles.couponInputContainer}>
+                  <TextInput
+                    style={styles.couponInput}
+                    placeholder="Enter Coupon Code"
+                    placeholderTextColor={theme.colors.textMuted}
+                    value={couponCode}
+                    onChangeText={(text) => {
+                      setCouponCode(text.toUpperCase());
+                      setCouponError('');
+                    }}
+                    autoCapitalize="characters"
+                  />
+                  <TouchableOpacity
+                    style={[styles.applyButton, !couponLoading && !couponCode.trim() && styles.applyButtonDisabled]}
+                    onPress={applyCoupon}
+                    disabled={couponLoading || !couponCode.trim()}
+                  >
+                    {couponLoading ? (
+                      <ActivityIndicator size="small" color="#fff" />
+                    ) : (
+                      <AppText weight="bold" style={{ color: '#fff', fontSize: 12 }}>APPLY</AppText>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
+            {couponError ? (
+              <AppText size="small" color="danger" style={{ marginTop: 4 }}>{couponError}</AppText>
             ) : null}
-             <AppText
-              weight="bold"
-              size="h2"
-              style={{ color: theme.colors.primary }}
-            >
-              ₹{paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) : (totalPrice - discountAmount)}
-            </AppText>
           </View>
-        </View>
 
-        {isRegionAllowed ? (
-          <AppButton
-            title={
-              isComingSoon(category?.status)
-                ? 'Coming Soon - Booking Unavailable'
-                : booking
-                  ? 'Booking...'
-                  : bookingMode === 'schedule'
-                    ? (paymentType === 'ADVANCE' ? 'Pay Advance & Schedule' : 'Pay Full & Schedule')
-                    : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay Full & Book')
-            }
-            disabled={isComingSoon(category?.status) || booking || (bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
-            onPress={handleBookNow}
-            loading={booking}
-            variant="primary"
-            style={styles.bookButton}
-          />
-        ) : (
-          <View style={styles.unavailableContainer}>
-            <Ionicons name="alert-circle-outline" size={20} color={theme.colors.danger || '#FF3B30'} style={{ marginRight: 6 }} />
-            <AppText size="small" color="danger" weight="semibold">
-              Unavailable in your region
+          <View style={styles.priceDisplay}>
+            <AppText size="body" weight="semibold" style={{ flexShrink: 1 }}>
+              {isV2 ? 'Estimated total' : paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
             </AppText>
+            <View style={{ alignItems: 'flex-end', flexShrink: 1 }}>
+              {discountAmount > 0 ? (
+                <AppText
+                  size="small"
+                  style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
+                >
+                  ₹{totalPrice}
+                </AppText>
+              ) : totalOriginalPrice > totalPrice ? (
+                <AppText
+                  size="small"
+                  style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
+                >
+                  ₹{totalOriginalPrice}
+                </AppText>
+              ) : null}
+              <AppText
+                weight="bold"
+                size="h1"
+                style={styles.totalAmount}
+              >
+                ₹{paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) : (totalPrice - discountAmount)}
+              </AppText>
+            </View>
           </View>
-        )}
-      </View>
+
+          {isRegionAllowed ? (
+            <AppButton
+              title={
+                isComingSoon(category?.status)
+                  ? 'Coming Soon - Booking Unavailable'
+                  : (booking || paying)
+                    ? 'Processing Payment...'
+                    : bookingMode === 'schedule'
+                      ? (paymentType === 'ADVANCE' ? 'Pay Advance & Schedule' : 'Pay & Schedule')
+                      : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay & Book')
+              }
+              disabled={isComingSoon(category?.status) || booking || paying || checkout.busy || !checkout.ready ||
+                Boolean(checkout.attempt) || !routeReady || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
+              onPress={handleBookNow}
+              loading={booking || paying}
+              variant="primary"
+              style={styles.bookButton}
+              textStyle={styles.bookButtonText}
+            />
+          ) : (
+            <View style={styles.unavailableContainer}>
+              <Ionicons name="alert-circle-outline" size={20} color={theme.colors.danger || '#FF3B30'} style={{ marginRight: 6 }} />
+              <AppText size="small" color="danger" weight="semibold">
+                Unavailable in your region
+              </AppText>
+            </View>
+          )}
+        </View>
+      </ScrollView>
 
       {/* Modals */}
       <CalendarModal
         visible={showCalendar}
-        selectedDate={selectedDate}
+        selectedDate={isV2 ? v2CalendarDate : selectedDate}
         onClose={() => setShowCalendar(false)}
-        onSelect={setSelectedDate}
-        minDate={(() => {
-          const d = new Date();
-          d.setDate(d.getDate() + 1);
-          return d;
-        })()}
+        onSelect={date => {
+          if (isV2) {
+            setV2Day(calendarKey(date));
+            setV2Selection(undefined);
+          } else setSelectedDate(date);
+        }}
+        minDate={calendarMin}
+        maxDate={calendarMax}
       />
 
       {showTimePicker && (
@@ -1005,190 +1706,327 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         />
       )}
 
-      {/* Simulated Payment Sheet Modal */}
+      {paymentModal}
+
+      {/* PAYMENT SUMMARY BOTTOM SHEET MODAL */}
       <Modal
-        visible={showPaymentSheet}
+        visible={showPaymentSummarySheet}
         animationType="slide"
         transparent={true}
-        onRequestClose={handleClosePaymentSheet}
-      >
-        <View style={styles.paymentSheetOverlay}>
-          <View style={[styles.paymentSheetContent, { backgroundColor: theme.colors.surface }]}>
-            {/* Header */}
-            <View style={styles.paymentSheetHeader}>
-              <AppText weight="bold" size="h3">Checkout Payment</AppText>
-              {!paying && (
-                <TouchableOpacity
-                  onPress={handleClosePaymentSheet}
-                  style={{ padding: 4 }}
-                >
-                  <Ionicons name="close" size={24} color={theme.colors.text} />
-                </TouchableOpacity>
-              )}
-            </View>
-
-            {/* Price Details Breakdown */}
-            <View style={[styles.paymentSheetPriceBox, { backgroundColor: theme.colors.background, alignItems: 'stretch' }]}>
-              <AppText weight="bold" size="body" style={{ marginBottom: 12, color: theme.colors.text, textAlign: 'center' }}>
-                Payment Breakdown
-              </AppText>
-              
-              <View style={styles.paymentSheetBillRow}>
-                <AppText size="small" color="textMuted">Item Total</AppText>
-                <AppText size="small" weight="semibold" style={{ color: theme.colors.text }}>₹{totalPrice}</AppText>
-              </View>
-
-              {discountAmount > 0 && (
-                <View style={styles.paymentSheetBillRow}>
-                  <AppText size="small" style={{ color: theme.colors.success }}>Discount</AppText>
-                  <AppText size="small" weight="semibold" style={{ color: theme.colors.success }}>-₹{discountAmount}</AppText>
-                </View>
-              )}
-
-              <View style={styles.paymentSheetBillRow}>
-                <AppText size="small" color="textMuted">Convenience Fee</AppText>
-                <AppText size="small" weight="semibold" style={{ color: theme.colors.text }}>₹{convenienceFee}</AppText>
-              </View>
-
-              <View style={{ height: 1, backgroundColor: theme.colors.border, marginVertical: 8 }} />
-
-              <View style={styles.paymentSheetBillRow}>
-                <AppText weight="bold" style={{ color: theme.colors.text }}>
-                  {paymentType === 'ADVANCE' ? 'Advance to Pay (18% + Fee)' : 'Total to Pay Now'}
-                </AppText>
-                <AppText weight="bold" size="body" style={{ color: theme.colors.primary }}>
-                  ₹{paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) + convenienceFee : (totalPrice - discountAmount) + convenienceFee}
-                </AppText>
-              </View>
-
-              {paymentType === 'ADVANCE' && (
-                <View style={{ marginTop: 8, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: theme.colors.border, paddingTop: 8 }}>
-                  <View style={styles.paymentSheetBillRow}>
-                    <AppText size="small" color="textMuted">Remaining Balance (collected after service)</AppText>
-                    <AppText size="small" weight="bold" style={{ color: theme.colors.text }}>
-                      ₹{Math.round((totalPrice - discountAmount) * 0.82)}
-                    </AppText>
-                  </View>
-                </View>
-              )}
-            </View>
-
-            {/* Payment Info */}
-            <View style={{ marginTop: 20, marginBottom: 10, alignItems: 'center', paddingHorizontal: 16 }}>
-              <Ionicons name="shield-checkmark-outline" size={48} color={theme.colors.primary} />
-              <AppText weight="semibold" size="body" style={{ marginTop: 12, textAlign: 'center', color: theme.colors.text }}>
-                Secure Payment with Razorpay
-              </AppText>
-              <AppText size="small" color="textMuted" style={{ marginTop: 8, textAlign: 'center', lineHeight: 18 }}>
-                You will be redirected to Razorpay's secure checkout. Supports Cards, UPI, Netbanking, and popular wallets.
-              </AppText>
-            </View>
-
-            {/* Action Buttons */}
-            <View style={{ marginTop: 24, paddingBottom: Platform.OS === 'ios' ? 24 : 12 }}>
-              <AppButton
-                title={paying ? "Processing Secure Payment..." : `Pay ₹${paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) + convenienceFee : (totalPrice - discountAmount) + convenienceFee}`}
-                onPress={handleSimulatedPayment}
-                loading={paying}
-                disabled={paying}
-                variant="primary"
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Cancel Booking Confirmation Modal */}
-      <Modal
-        visible={showCancelConfirm}
-        transparent={true}
-        animationType="fade"
-        onRequestClose={() => setShowCancelConfirm(false)}
-      >
-        <View style={styles.cancelConfirmOverlay}>
-          <View style={[styles.cancelConfirmBox, { backgroundColor: theme.colors.surface }]}>
-            <View style={styles.cancelConfirmIconWrap}>
-              <Ionicons name="information-circle" size={42} color={theme.colors.primary} />
-            </View>
-            <AppText weight="bold" size="h3" style={{ textAlign: 'center', marginBottom: 10, color: theme.colors.text }}>
-              Cancel Booking?
-            </AppText>
-            <AppText size="small" color="textMuted" style={{ textAlign: 'center', lineHeight: 20, marginBottom: 28 }}>
-              Closing the payment screen will cancel your booking request. Are you sure you want to cancel?
-            </AppText>
-            <View style={styles.cancelConfirmButtons}>
-              <TouchableOpacity
-                style={[styles.cancelConfirmBtn, styles.cancelConfirmBtnOutline, { borderColor: theme.colors.primary }]}
-                onPress={() => setShowCancelConfirm(false)}
-                activeOpacity={0.8}
-              >
-                <AppText weight="semibold" size="body" style={{ color: theme.colors.primary }}>
-                  No, Continue
-                </AppText>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.cancelConfirmBtn, styles.cancelConfirmBtnFill, { backgroundColor: theme.colors.primary }]}
-                onPress={handleConfirmCancel}
-                activeOpacity={0.8}
-              >
-                <AppText weight="semibold" size="body" style={{ color: '#fff' }}>
-                  Yes, Cancel
-                </AppText>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* Local WebView Modal for Razorpay Checkout */}
-      <Modal
-        visible={showWebViewModal}
-        animationType="slide"
-        transparent={false}
         onRequestClose={() => {
-          setShowWebViewModal(false);
-          setPaymentHtml(null);
-          setPaying(false);
+          if (!booking && !paying) setShowPaymentSummarySheet(false);
         }}
       >
-        <View style={{ flex: 1, backgroundColor: "#ffffff" }}>
-          <View style={{
-            flexDirection: 'row',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            paddingHorizontal: 16,
-            paddingVertical: 12,
-            backgroundColor: '#ffffff',
-            borderBottomWidth: 1,
-            borderBottomColor: '#e2e8f0'
-          }}>
-            <AppText weight="bold" size="body" style={{ color: '#0F172A' }}>Secure Razorpay Checkout</AppText>
-            <TouchableOpacity
-              onPress={() => {
-                setShowWebViewModal(false);
-                setPaymentHtml(null);
-                setPaying(false);
-              }}
-              style={{ padding: 4 }}
-            >
-              <Ionicons name="close" size={24} color="#0F172A" />
-            </TouchableOpacity>
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity
+            style={styles.modalBackdrop}
+            activeOpacity={1}
+            onPress={() => {
+              if (!booking && !paying) setShowPaymentSummarySheet(false);
+            }}
+          />
+
+          <View style={[styles.modalSheet, { backgroundColor: theme.colors.surface, paddingBottom: Math.max(insets.bottom, 20) }]}>
+            <View style={[styles.modalHeader, { borderBottomColor: theme.colors.border }]}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <AppText weight="bold" style={[styles.modalHeaderTitle, { color: theme.colors.text }]}>
+                  Payment Summary
+                </AppText>
+                <AppText size="caption" color="textMuted" numberOfLines={1} style={{ marginTop: 2 }}>
+                  {isCartCheckout ? `Cart Checkout (${filteredCartItems.length} ${filteredCartItems.length === 1 ? 'item' : 'items'})` : category?.serviceCategoryName}
+                </AppText>
+              </View>
+              <TouchableOpacity
+                style={[styles.modalCloseBtn, { backgroundColor: theme.colors.background }]}
+                onPress={() => {
+                  if (!booking && !paying) setShowPaymentSummarySheet(false);
+                }}
+                disabled={booking || paying}
+              >
+                <Ionicons name="close" size={20} color={theme.colors.textMuted} />
+              </TouchableOpacity>
+            </View>
+
+            {(() => {
+              const netServiceAmount = Math.max(0, totalPrice - discountAmount);
+              const payableAmount = paymentType === 'ADVANCE'
+                ? Math.round(netServiceAmount * 0.18) + convenienceFee
+                : netServiceAmount + convenienceFee;
+              const remainingAmount = paymentType === 'ADVANCE'
+                ? Math.max(0, Math.round(netServiceAmount * 0.82))
+                : 0;
+
+              return (
+                <>
+                  <View style={[styles.paymentSummaryBox, { backgroundColor: theme.colors.background, borderColor: theme.colors.border }]}>
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" color="textMuted">
+                        {!isCartCheckout && quantity > 1 ? `Price Amount (×${quantity})` : 'Price Amount'}
+                      </AppText>
+                      <AppText size="body" weight="semibold" style={{ color: theme.colors.text }}>
+                        ₹{totalPrice}
+                      </AppText>
+                    </View>
+
+                    {discountAmount > 0 && (
+                      <View style={styles.paymentSheetBillRow}>
+                        <AppText size="body" style={{ color: '#16A34A' }}>
+                          Discount{appliedCoupon?.code ? ` (${appliedCoupon.code})` : ''}
+                        </AppText>
+                        <AppText size="body" weight="semibold" style={{ color: '#16A34A' }}>
+                          -₹{discountAmount}
+                        </AppText>
+                      </View>
+                    )}
+
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" color="textMuted">
+                        Convenience Fee
+                      </AppText>
+                      <AppText size="body" weight="semibold" style={{ color: theme.colors.text }}>
+                        ₹{convenienceFee}
+                      </AppText>
+                    </View>
+
+                    <View style={[styles.paymentSummaryDivider, { backgroundColor: theme.colors.border }]} />
+
+                    <View style={styles.paymentSheetBillRow}>
+                      <AppText size="body" weight="bold" style={{ color: theme.colors.text }}>
+                        {paymentType === 'ADVANCE' ? 'Advance to Pay (18% + Fee)' : 'Total Payable'}
+                      </AppText>
+                      <AppText size="h2" weight="bold" style={{ color: theme.colors.primary }}>
+                        ₹{payableAmount}
+                      </AppText>
+                    </View>
+
+                    {paymentType === 'ADVANCE' && (
+                      <View style={[styles.paymentSheetBillRow, { marginTop: 6 }]}>
+                        <AppText size="small" color="textMuted">
+                          Remaining Balance (after service)
+                        </AppText>
+                        <AppText size="small" weight="semibold" style={{ color: theme.colors.text }}>
+                          ₹{remainingAmount}
+                        </AppText>
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.paymentSecurityRow}>
+                    <Ionicons name="shield-checkmark-outline" size={16} color={theme.colors.textMuted} />
+                    <AppText size="caption" color="textMuted">
+                      Proceed to secure Razorpay checkout
+                    </AppText>
+                  </View>
+
+                  <AppButton
+                    title={(booking || paying) ? 'Opening Checkout...' : `Proceed to Pay ₹${payableAmount}`}
+                    onPress={handleConfirmAndPay}
+                    loading={booking || paying}
+                    disabled={booking || paying}
+                    variant="primary"
+                    style={styles.bookButton}
+                    textStyle={styles.bookButtonText}
+                  />
+                </>
+              );
+            })()}
           </View>
-          {paymentHtml && (
-            <WebView
-              originWhitelist={["*"]}
-              source={{ html: paymentHtml }}
-              javaScriptEnabled
-              domStorageEnabled
-              onMessage={handleWebViewMessage}
-              startInLoadingState
-              renderLoading={() => (
-                <View style={{ ...StyleSheet.absoluteFillObject, justifyContent: "center", alignItems: "center", backgroundColor: '#ffffff' }}>
-                  <ActivityIndicator size="large" color="#f97316" />
+        </View>
+      </Modal>
+
+      {/* ADDRESS SELECTION BOTTOM SHEET MODAL */}
+      <Modal
+        visible={showAddressModal}
+        animationType="slide"
+        transparent={true}
+        onRequestClose={() => setShowAddressModal(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <TouchableOpacity
+            style={styles.modalBackdrop}
+            activeOpacity={1}
+            onPress={() => setShowAddressModal(false)}
+          />
+
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 20) }]}>
+            {/* Header */}
+            <View style={styles.modalHeader}>
+              <View>
+                <AppText weight="bold" style={styles.modalHeaderTitle}>
+                  Select Service Address
+                </AppText>
+                <AppText size="caption" color="textMuted" style={{ marginTop: 2 }}>
+                  Where should our professional arrive?
+                </AppText>
+              </View>
+              <TouchableOpacity
+                style={styles.modalCloseBtn}
+                onPress={() => setShowAddressModal(false)}
+              >
+                <Ionicons name="close" size={20} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Quick Actions */}
+            <View style={styles.quickActionsRow}>
+              <TouchableOpacity
+                style={styles.quickActionBtn}
+                onPress={() => {
+                  setShowAddressModal(false);
+                  handleUseCurrentLocation();
+                }}
+                activeOpacity={0.8}
+              >
+                <View style={[styles.quickActionIconBg, { backgroundColor: "#ECFDF5" }]}>
+                  <Ionicons name="navigate" size={18} color="#059669" />
                 </View>
+                <AppText weight="semibold" style={styles.quickActionText}>
+                  Use Current GPS
+                </AppText>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.quickActionBtn}
+                onPress={handleOpenAddAddress}
+                activeOpacity={0.8}
+              >
+                <View style={[styles.quickActionIconBg, { backgroundColor: "#EFF6FF" }]}>
+                  <Ionicons name="add" size={20} color="#2563EB" />
+                </View>
+                <AppText weight="semibold" style={styles.quickActionText}>
+                  Add New Address
+                </AppText>
+              </TouchableOpacity>
+            </View>
+
+            {/* Saved Addresses List Header */}
+            <AppText weight="bold" size="small" color="textMuted" style={styles.savedAddressesTitle}>
+              Saved Addresses
+            </AppText>
+
+            {savedAddresses.length > 0 && (
+              <AppSearchBar
+                value={addressSearchQuery}
+                onChangeText={setAddressSearchQuery}
+                placeholder="Search saved addresses..."
+                onClear={() => setAddressSearchQuery("")}
+                containerStyle={{ marginBottom: 10, marginHorizontal: 0, paddingVertical: 8 }}
+              />
+            )}
+
+            <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              {savedAddresses.length === 0 ? (
+                <View style={styles.emptyAddressBox}>
+                  <Ionicons name="location-outline" size={36} color="#94A3B8" />
+                  <AppText size="small" color="textMuted" style={{ marginTop: 8, textAlign: "center" }}>
+                    No saved addresses found. You can add a new address or use current GPS location above.
+                  </AppText>
+                </View>
+              ) : savedAddresses.filter((addr: any) => {
+                  if (!addressSearchQuery.trim()) return true;
+                  const q = addressSearchQuery.toLowerCase().trim();
+                  const title = (addr.title || "").toLowerCase();
+                  const line1 = (addr.line1 || addr.address || "").toLowerCase();
+                  const area = (addr.area || "").toLowerCase();
+                  const landmark = (addr.landmark || "").toLowerCase();
+                  const apartment = (addr.apartmentName || "").toLowerCase();
+                  const flatNo = (addr.flatNo || "").toLowerCase();
+                  return (
+                    title.includes(q) ||
+                    line1.includes(q) ||
+                    area.includes(q) ||
+                    landmark.includes(q) ||
+                    apartment.includes(q) ||
+                    flatNo.includes(q)
+                  );
+                }).length === 0 ? (
+                <View style={styles.emptyAddressBox}>
+                  <Ionicons name="search-outline" size={32} color="#94A3B8" />
+                  <AppText size="small" color="textMuted" style={{ marginTop: 8, textAlign: "center" }}>
+                    No saved address matches &quot;{addressSearchQuery}&quot;.
+                  </AppText>
+                </View>
+              ) : (
+                savedAddresses
+                  .filter((addr: any) => {
+                    if (!addressSearchQuery.trim()) return true;
+                    const q = addressSearchQuery.toLowerCase().trim();
+                    const title = (addr.title || "").toLowerCase();
+                    const line1 = (addr.line1 || addr.address || "").toLowerCase();
+                    const area = (addr.area || "").toLowerCase();
+                    const landmark = (addr.landmark || "").toLowerCase();
+                    const apartment = (addr.apartmentName || "").toLowerCase();
+                    const flatNo = (addr.flatNo || "").toLowerCase();
+                    return (
+                      title.includes(q) ||
+                      line1.includes(q) ||
+                      area.includes(q) ||
+                      landmark.includes(q) ||
+                      apartment.includes(q) ||
+                      flatNo.includes(q)
+                    );
+                  })
+                  .map((addr: any, idx: number) => {
+                  const isSelected =
+                    (selectedAddress?._id && (selectedAddress._id === addr._id || selectedAddress._id === addr.id)) ||
+                    (selectedAddress?.id && (selectedAddress.id === addr.id || selectedAddress.id === addr._id)) ||
+                    (selectedAddress?.line1 && selectedAddress.line1 === (addr.line1 || addr.address));
+
+                  const titleTag = addr.title || (idx === 0 ? "Home" : "Address");
+
+                  return (
+                    <TouchableOpacity
+                      key={addr._id || addr.id || idx}
+                      style={[
+                        styles.addressItemCard,
+                        isSelected && styles.addressItemCardActive,
+                      ]}
+                      onPress={() => handleSelectSavedAddress(addr)}
+                      activeOpacity={0.8}
+                    >
+                      <View style={{ marginRight: 12, marginTop: 2 }}>
+                        <Ionicons
+                          name={isSelected ? "radio-button-on" : "radio-button-off"}
+                          size={20}
+                          color={isSelected ? theme.colors.primary : "#94A3B8"}
+                        />
+                      </View>
+
+                      <View style={{ flex: 1 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                          <AppText weight="bold" style={{ fontSize: 14, color: isSelected ? theme.colors.primary : "#0F172A" }}>
+                            {titleTag}
+                          </AppText>
+                          {addr.isDefault && (
+                            <View style={styles.defaultChip}>
+                              <AppText style={styles.defaultChipText}>Default</AppText>
+                            </View>
+                          )}
+                        </View>
+
+                        {addr.flatNo || addr.apartmentName ? (
+                          <AppText size="small" weight="medium" style={{ color: "#334155", marginTop: 2 }} numberOfLines={1}>
+                            {[addr.flatNo ? `Flat ${addr.flatNo}` : '', addr.apartmentName].filter(Boolean).join(', ')}
+                          </AppText>
+                        ) : null}
+
+                        <AppText size="caption" color="textMuted" numberOfLines={2} style={{ marginTop: 2 }}>
+                          {addr.landmark ? `Near ${addr.landmark}, ` : ''}{addr.area || addr.line1 || addr.address}
+                        </AppText>
+                      </View>
+
+                      <TouchableOpacity
+                        style={styles.addressEditBtn}
+                        onPress={() => handleEditAddressItem(addr)}
+                      >
+                        <Ionicons name="pencil" size={16} color="#64748B" />
+                      </TouchableOpacity>
+                    </TouchableOpacity>
+                  );
+                })
               )}
-            />
-          )}
+            </ScrollView>
+          </View>
         </View>
       </Modal>
     </View>
@@ -1206,7 +2044,6 @@ const createStyles = (theme: any) =>
     },
     scrollContent: {
       flexGrow: 1,
-      paddingBottom: 200,
     },
     loadingContainer: {
       flex: 1,
@@ -1236,48 +2073,184 @@ const createStyles = (theme: any) =>
       fontSize: 14,
     },
     heroImage: {
-      width: width,
-      height: 280,
+      width: '100%',
+      aspectRatio: 1.85,
+      maxHeight: 240,
       backgroundColor: theme.colors.surface,
     },
     spacer: {
-      height: theme.spacing.xl,
+      height: 12,
     },
     bottomBar: {
-      position: 'absolute',
-      bottom: 0,
-      left: 0,
-      right: 0,
-      paddingHorizontal: theme.spacing.lg,
-      paddingTop: theme.spacing.lg,
-      paddingBottom: theme.spacing.md,
-      backgroundColor: theme.colors.background,
+      paddingHorizontal: 16,
+      paddingTop: 12,
+      backgroundColor: theme.colors.surface,
       borderTopWidth: 1,
       borderTopColor: theme.colors.border,
-      shadowColor: theme.colors.cardShadow,
-      shadowOffset: { width: 0, height: -4 },
-      shadowOpacity: 0.1,
-      shadowRadius: 12,
-      elevation: 8,
     },
     priceDisplay: {
       flexDirection: 'row',
       justifyContent: 'space-between',
       alignItems: 'center',
-      marginBottom: theme.spacing.md,
+      marginBottom: 10,
+      gap: 8,
+    },
+    totalAmount: {
+      color: theme.dark ? theme.colors.text : theme.colors.primary,
+      fontVariant: ['tabular-nums'],
+      textAlign: 'right',
     },
     bookButton: {
-      borderRadius: theme.radius.lg,
+      minHeight: 50,
+      paddingHorizontal: 12,
+      borderRadius: theme.radius.md,
+    },
+    bookButtonText: {
+      color: '#FFFFFF',
+      fontWeight: '700',
+      textAlign: 'center',
     },
     locationCard: {
       flexDirection: "row",
       alignItems: "center",
-      padding: 16,
+      padding: 12,
       backgroundColor: theme.colors.surface,
       marginHorizontal: 16,
-      marginTop: 12,
-      borderRadius: 12,
+      marginBottom: 12,
+      borderRadius: theme.radius.md,
+      borderWidth: 1,
+      borderColor: theme.colors.border,
+      gap: 8,
     },
+    locationIconCircle: {
+      width: 32,
+      height: 32,
+      borderRadius: 10,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    changeActionBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: theme.colors.primary + "15",
+      paddingVertical: 6,
+      paddingHorizontal: 8,
+      borderRadius: 8,
+      gap: 2,
+    },
+    modalOverlay: {
+      flex: 1,
+      justifyContent: "flex-end",
+    },
+    modalBackdrop: {
+      ...StyleSheet.absoluteFillObject,
+      backgroundColor: "rgba(0,0,0,0.5)",
+    },
+    modalSheet: {
+      backgroundColor: "#FFFFFF",
+      borderTopLeftRadius: 24,
+      borderTopRightRadius: 24,
+      paddingTop: 20,
+      paddingHorizontal: 18,
+      shadowColor: "#000",
+      shadowOffset: { width: 0, height: -4 },
+      shadowOpacity: 0.15,
+      shadowRadius: 12,
+      elevation: 10,
+    },
+    modalHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      paddingBottom: 14,
+      borderBottomWidth: 1,
+      borderBottomColor: "#F1F5F9",
+    },
+    modalHeaderTitle: {
+      fontSize: 18,
+      color: "#0F172A",
+    },
+    modalCloseBtn: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
+      backgroundColor: "#F1F5F9",
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    quickActionsRow: {
+      flexDirection: "row",
+      gap: 10,
+      marginTop: 14,
+    },
+    quickActionBtn: {
+      flex: 1,
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: "#F8FAFC",
+      borderRadius: 12,
+      padding: 10,
+      borderWidth: 1,
+      borderColor: "#E2E8F0",
+      gap: 8,
+    },
+    quickActionIconBg: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    quickActionText: {
+      fontSize: 12,
+      color: "#1E293B",
+      flex: 1,
+    },
+    savedAddressesTitle: {
+      marginTop: 16,
+      marginBottom: 10,
+      textTransform: "uppercase",
+      letterSpacing: 0.5,
+    },
+    emptyAddressBox: {
+      alignItems: "center",
+      justifyContent: "center",
+      paddingVertical: 28,
+      paddingHorizontal: 16,
+    },
+    addressItemCard: {
+      flexDirection: "row",
+      alignItems: "center",
+      padding: 14,
+      backgroundColor: "#F8FAFC",
+      borderRadius: 14,
+      borderWidth: 1.5,
+      borderColor: "#E2E8F0",
+      marginBottom: 10,
+    },
+    addressItemCardActive: {
+      borderColor: theme.colors.primary || "#047857",
+      backgroundColor: "#F0FDF4",
+    },
+    defaultChip: {
+      backgroundColor: "#ECFDF5",
+      paddingHorizontal: 6,
+      paddingVertical: 2,
+      borderRadius: 4,
+      borderWidth: 1,
+      borderColor: "#A7F3D0",
+    },
+    defaultChipText: {
+      fontSize: 10,
+      color: "#059669",
+      fontWeight: "700",
+    },
+    addressEditBtn: {
+      padding: 6,
+      borderRadius: 8,
+      marginLeft: 8,
+    },
+
     referralCard: {
       padding: 16,
       backgroundColor: theme.colors.surface,
@@ -1299,12 +2272,17 @@ const createStyles = (theme: any) =>
       backgroundColor: theme.colors.background,
     },
     couponSection: {
-      backgroundColor: theme.colors.surface,
+      backgroundColor: theme.colors.background,
       borderRadius: theme.radius.md,
-      padding: 12,
-      marginBottom: 16,
+      padding: 8,
+      marginBottom: 10,
       borderWidth: 1,
       borderColor: theme.colors.border,
+    },
+    couponSectionApplied: {
+      backgroundColor: "#FFFFFF",
+      borderLeftWidth: 4,
+      borderLeftColor: theme.colors.success,
     },
     couponInputContainer: {
       flex: 1,
@@ -1313,7 +2291,10 @@ const createStyles = (theme: any) =>
     },
     couponInput: {
       flex: 1,
-      height: 36,
+      minWidth: 0,
+      minHeight: 44,
+      paddingVertical: 6,
+      backgroundColor: theme.colors.surface,
       borderWidth: 1,
       borderColor: theme.colors.border,
       borderRadius: theme.radius.sm,
@@ -1324,33 +2305,43 @@ const createStyles = (theme: any) =>
     },
     applyButton: {
       backgroundColor: theme.colors.primary,
-      paddingHorizontal: 16,
-      height: 36,
+      minWidth: 60,
+      paddingHorizontal: 10,
+      minHeight: 44,
       borderRadius: theme.radius.sm,
       justifyContent: 'center',
       alignItems: 'center',
     },
+    applyButtonDisabled: {
+      opacity: 0.55,
+    },
     paymentOptionsCard: {
       backgroundColor: theme.colors.surface,
-      borderRadius: 12,
+      borderRadius: theme.radius.md,
       marginHorizontal: 16,
-      marginTop: 12,
-      padding: 16,
+      padding: 12,
       borderWidth: 1,
       borderColor: theme.colors.border,
     },
     paymentOptionRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      padding: 12,
+      paddingHorizontal: 10,
+      paddingVertical: 8,
+      minHeight: 44,
+      gap: 8,
       borderWidth: 1,
       borderColor: theme.colors.border,
       borderRadius: 8,
-      marginVertical: 6,
+      marginTop: 6,
+    },
+    paymentAmount: {
+      fontVariant: ['tabular-nums'],
+      color: theme.dark ? theme.colors.text : theme.colors.primary,
     },
     paymentOptionActive: {
-      borderColor: theme.colors.primary,
-      backgroundColor: theme.colors.primary + '10',
+      borderColor: theme.dark ? theme.colors.primaryDark : theme.colors.primary,
+      backgroundColor: theme.colors.primary + '14',
     },
     paymentSheetOverlay: {
       flex: 1,
@@ -1404,8 +2395,8 @@ const createStyles = (theme: any) =>
       backgroundColor: theme.colors.surface,
       borderRadius: 12,
       marginHorizontal: 16,
-      marginTop: 16,
-      padding: 16,
+      marginVertical: 12,
+      padding: 12,
       borderWidth: 1,
       borderColor: theme.colors.border,
     },
@@ -1446,8 +2437,28 @@ const createStyles = (theme: any) =>
     paymentSheetBillRow: {
       flexDirection: 'row',
       justifyContent: 'space-between',
-      marginVertical: 4,
+      alignItems: 'center',
+      marginVertical: 5,
       width: '100%',
+    },
+    paymentSummaryBox: {
+      borderRadius: 14,
+      borderWidth: 1,
+      padding: 16,
+      marginTop: 16,
+      marginBottom: 12,
+    },
+    paymentSummaryDivider: {
+      height: 1,
+      width: '100%',
+      marginVertical: 10,
+    },
+    paymentSecurityRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      marginBottom: 14,
     },
     cancelConfirmOverlay: {
       flex: 1,
@@ -1489,6 +2500,31 @@ const createStyles = (theme: any) =>
     },
     cancelConfirmBtnFill: {
       borderWidth: 0,
+    },
+    offerBannerCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: '#ECFDF5',
+      borderColor: '#BBF7D0',
+      borderWidth: 1,
+      borderRadius: theme.radius.md,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      marginHorizontal: 16,
+      marginBottom: 12,
+      gap: 8,
+    },
+    offerBannerLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      flex: 1,
+    },
+    offerBannerBadge: {
+      backgroundColor: '#26413C',
+      paddingHorizontal: 8,
+      paddingVertical: 4,
+      borderRadius: 12,
     },
   });
 

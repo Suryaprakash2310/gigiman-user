@@ -1,3 +1,9 @@
+import { getResumeBookingScreen } from '@/src/features/homeHelper/api';
+import { useAuthContext } from '@/src/context/AuthContext';
+import { useActiveBookingScreen } from '@/src/features/homeHelper/useAvailability';
+import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
+import { checkoutStatus } from '@/src/features/homeHelper/contract';
+import { checkoutBookingTab, confirmedCheckout, takeConfirmedCheckout } from '@/src/features/homeHelper/checkout';
 import AppText from "@/src/components/ui/AppText";
 import { BookingItem, useBooking } from "@/src/context/BookingContext";
 import { mapBookingToBookingItem } from "../utils/mapBooking";
@@ -19,7 +25,12 @@ import BookingListCard from "../components/BookingListCard";
 import AppHeader from "../components/ui/AppHeader";
 import { BookingParamList } from "../navigation/stacks/BookingStack";
 
-type TabType = "ongoing" | "manualAssignment" | "upcoming" | "history";
+import { useRecurringStore } from "../store/recurringStore";
+import PlanCard from "../components/recurring/PlanCard";
+
+const ignoreSlotRefresh = () => {};
+
+type TabType = "ongoing" | "manualAssignment" | "upcoming" | "history" | "recurring";
 type BookingRouteProp = RouteProp<BookingParamList, "BookingsMain">;
 
 export default function BookingScreen() {
@@ -27,8 +38,12 @@ export default function BookingScreen() {
   const styles = createStyles(theme);
   const navigation = useNavigation<any>();
   const route = useRoute<BookingRouteProp>();
-  const { ongoing, upcoming, manualBookings } = useBooking();
+  const { ongoing, upcoming, manualBookings, bookings, upsertBooking, refreshBooking, refreshBookings } = useBooking();
+  const { plans, fetchPlans } = useRecurringStore();
   const insets = useSafeAreaInsets();
+  const { user, accessToken } = useAuthContext();
+  const active = useActiveBookingScreen();
+  const checkout = useHomeHelperCheckout(user?._id, accessToken, active, ignoreSlotRefresh);
 
   const [activeTab, setActiveTab] = useState<TabType>("ongoing");
   const prevManualBookingsCount = useRef(manualBookings?.length || 0);
@@ -47,7 +62,28 @@ export default function BookingScreen() {
     } else if (upcoming.length > 0) {
       setActiveTab("upcoming");
     }
-  }, [route.params?.activeTab]);
+  }, [route.params?.activeTab, route.params?.checkoutBookingId]);
+
+  const confirmed = confirmedCheckout(checkout.attempt, checkout.booking);
+  const acknowledged = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!active) {
+      acknowledged.current = undefined;
+      return;
+    }
+    if (checkout.busy) return;
+    const paid = takeConfirmedCheckout(acknowledged, checkout.attempt, confirmed);
+    if (!paid) return;
+    const item = mapBookingToBookingItem(paid);
+    upsertBooking(item, true);
+    setActiveTab(checkoutBookingTab(item.status));
+    if (route.params?.checkoutBookingId !== item._id) {
+      void refreshBooking(item._id, true);
+      void refreshBookings();
+    }
+    void checkout.run('acknowledge');
+  }, [active, checkout.busy, checkout.attempt, checkout.run, confirmed, route.params?.checkoutBookingId,
+    upsertBooking, refreshBooking, refreshBookings]);
 
   // Auto-switch tabs if a manual booking gets assigned
   useEffect(() => {
@@ -92,11 +128,24 @@ export default function BookingScreen() {
     }
   }, [activeTab, fetchHistory]);
 
+  useEffect(() => {
+    if (activeTab === "recurring") {
+      fetchPlans();
+    }
+  }, [activeTab, fetchPlans]);
+
   // Get data for current tab
-  const getTabData = (): BookingItem[] => {
-    let rawData: BookingItem[] = [];
+  const recoveredHistory = bookings.filter(booking => booking.capacityCheckout &&
+    ['cancelled', 'completed'].includes(booking.status));
+  const recoveredHistoryIds = new Set(recoveredHistory.map(item => item._id));
+  const history = [...recoveredHistory, ...historyBookings.filter(item => !recoveredHistoryIds.has(item._id))];
+
+  const getTabData = (): any[] => {
+    let rawData: any[] = [];
     if (activeTab === "history") {
-      rawData = historyBookings;
+      rawData = history;
+    } else if (activeTab === "recurring") {
+      rawData = plans.filter(p => p.status !== "cancelled");
     } else if (activeTab === "manualAssignment") {
       rawData = manualBookings || [];
     } else {
@@ -104,6 +153,10 @@ export default function BookingScreen() {
       rawData = sourceData.filter(
         b => b.status !== "completed" && b.status !== "cancelled"
       );
+    }
+
+    if (activeTab === "recurring") {
+      return rawData;
     }
 
     // De-duplicate items by _id to prevent duplicate key warnings
@@ -115,7 +168,12 @@ export default function BookingScreen() {
   const data = getTabData();
   const empty = data.length === 0;
 
-  const handleCardPress = (booking: BookingItem) => {
+  const handleCardPress = async (booking: BookingItem) => {
+    if (booking.capacityCheckout || checkout.attempt?.bookingId === booking._id) {
+      navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
+      return;
+    }
+
     if (booking.status === "cancelled") {
       navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
       return;
@@ -127,21 +185,29 @@ export default function BookingScreen() {
     }
 
     if (booking.status === "searching") {
-      navigation.navigate("Searching", { bookingId: booking._id });
+      const screen = await getResumeBookingScreen(booking._id);
+      navigation.navigate(screen, { bookingId: booking._id, activeTab });
       return;
     }
 
     if (
-      booking.status === "otp" ||
-      booking.status === "in_progress" ||
-      booking.status === "assigned"
+      [
+        "accepted",
+        "assigned",
+        "provider_started_trip",
+        "provider_on_the_way",
+        "provider_arrived",
+        "otp",
+        "otp_verified",
+        "in_progress",
+      ].includes(booking.status)
     ) {
       navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
       return;
     }
 
     if (booking.status === "completed") {
-      //navigation.navigate("Review", { bookingId: booking._id });
+      navigation.navigate("BookingDetails", { bookingId: booking._id, activeTab });
       return;
     }
 
@@ -173,6 +239,11 @@ export default function BookingScreen() {
           title: "No Completed Bookings",
           subtitle: "Your completed service history will appear here.",
         };
+      case "recurring":
+        return {
+          title: "No Active Recurring Plans",
+          subtitle: "Set up a recurring schedule under service booking to clean automatically.",
+        };
     }
   };
 
@@ -180,6 +251,7 @@ export default function BookingScreen() {
     { key: "ongoing", label: "Ongoing", icon: "pulse-outline" },
     { key: "upcoming", label: "Upcoming", icon: "calendar-outline" },
     { key: "manualAssignment", label: "Awaiting Assignment", icon: "person-add-outline" },
+    { key: "recurring", label: "Recurring", icon: "sync-outline" },
     { key: "history", label: "History", icon: "time-outline" },
   ];
 
@@ -196,6 +268,34 @@ export default function BookingScreen() {
         />
       </View>
 
+      {confirmed && checkout.error && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={{ marginHorizontal: 16, marginBottom: 8, padding: 12, backgroundColor: theme.colors.surface }}
+          onPress={() => {
+            if (checkout.attempt?.cartLineId) navigation.navigate('ServiceTab', { screen: 'CartScreen' });
+            else void checkout.run('acknowledge');
+          }}
+        >
+          <AppText weight="bold">{checkout.attempt?.cartLineId ? 'Open cart' : 'Check checkout status'}</AppText>
+          <AppText size="caption" color="textMuted">{checkout.error}</AppText>
+        </TouchableOpacity>
+      )}
+      {!confirmed && (checkout.attempt || checkout.error) && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={{ marginHorizontal: 16, marginBottom: 8, padding: 12, backgroundColor: theme.colors.surface }}
+          onPress={() => navigation.navigate('ServiceTab', { screen: 'Booking', params: {
+            recoveryOnly: true, serviceCategoryId: undefined, domainServiceId: undefined, serviceData: undefined,
+          } })}
+        >
+          <AppText weight="bold">Home Helper checkout</AppText>
+          <AppText color="textMuted" size="caption">
+            {checkoutStatus(checkout.booking?.capacityCheckout, Boolean(checkout.attempt?.evidence), checkout.booking?.assignmentStatus)}
+          </AppText>
+        </TouchableOpacity>
+      )}
+
       {/* TABS */}
       <ScrollView
         horizontal
@@ -207,13 +307,15 @@ export default function BookingScreen() {
           const active = tab.key === activeTab;
           const rawData = tab.key === "ongoing" ? ongoing : upcoming;
           const count =
-            tab.key === "history"
-              ? historyBookings.length
-              : tab.key === "manualAssignment"
-                ? (manualBookings?.length || 0)
-                : rawData.filter(
-                    b => b.status !== "completed" && b.status !== "cancelled"
-                  ).length;
+            tab.key === "recurring"
+              ? plans.filter(p => p.status !== "cancelled").length
+              : tab.key === "history"
+                ? history.length
+                : tab.key === "manualAssignment"
+                  ? (manualBookings?.length || 0)
+                  : rawData.filter(
+                      b => b.status !== "completed" && b.status !== "cancelled"
+                    ).length;
 
           return (
             <TouchableOpacity
@@ -305,27 +407,86 @@ export default function BookingScreen() {
           </AppText>
           <AppText
             color="textMuted"
-            style={{ marginTop: 6, textAlign: "center", width: "70%" }}
+            style={{ marginTop: 6, textAlign: "center", width: "70%", lineHeight: 20 }}
           >
             {getEmptyText().subtitle}
           </AppText>
+          <TouchableOpacity
+            style={{
+              marginTop: 18,
+              backgroundColor: theme.colors.primary,
+              paddingHorizontal: 20,
+              paddingVertical: 11,
+              borderRadius: 12,
+            }}
+            onPress={() => navigation.navigate("ServiceTab", { screen: "MainServiceScreen" })}
+            activeOpacity={0.85}
+          >
+            <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 14 }}>
+              Explore Services
+            </AppText>
+          </TouchableOpacity>
         </View>
       )}
+
 
       {/* LIST */}
       {!empty && !(activeTab === "history" && historyLoading) && (
         <FlatList
           data={data}
-          keyExtractor={(item) => String(item._id)}
+          keyExtractor={(item) => String(item._id || item.id)}
           style={[styles.list, activeTab === "history" && { marginTop: 20 }]}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[styles.listContent, { paddingBottom: insets.bottom + 90 }]}
           showsVerticalScrollIndicator={false}
-          renderItem={({ item }) => (
-            <BookingListCard
-              booking={item}
-              onPress={() => handleCardPress(item)}
-            />
-          )}
+          renderItem={({ item }) => {
+            if (activeTab === "recurring") {
+              return (
+                <PlanCard
+                  plan={item}
+                  onPress={() => {
+                    navigation.navigate("HomeTab", {
+                      screen: "RecurringPlans",
+                      params: {
+                        screen: "PlanDetails",
+                        params: { planId: item.id }
+                      }
+                    });
+                  }}
+                  onPauseToggle={() => useRecurringStore.getState().pausePlan(item.id)}
+                  onSkipNext={() => useRecurringStore.getState().skipNextVisit(item.id)}
+                  onReschedule={() => {
+                    navigation.navigate("HomeTab", {
+                      screen: "RecurringPlans",
+                      params: {
+                        screen: "PlanDetails",
+                        params: { planId: item.id }
+                      }
+                    });
+                  }}
+                  onEdit={() => {
+                    navigation.navigate("HomeTab", {
+                      screen: "RecurringPlans",
+                      params: {
+                        screen: "RecurringBooking",
+                        params: { editPlanId: item.id }
+                      }
+                    });
+                  }}
+                  onCancel={() => useRecurringStore.getState().cancelPlan(item.id)}
+                  style={{ marginBottom: 16 }}
+                />
+              );
+            }
+            return (
+              <BookingListCard
+                booking={item}
+                onPress={() => handleCardPress(item)}
+                onReviewPress={() =>
+                  navigation.navigate("Review", { bookingId: String(item._id) })
+                }
+              />
+            );
+          }}
         />
       )}
     </View>

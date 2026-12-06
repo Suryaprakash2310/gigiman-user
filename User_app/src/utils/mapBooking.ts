@@ -5,7 +5,15 @@ function normalizeStatus(booking: any): BookingStatus {
   const assignment = booking.assignmentStatus?.toLowerCase();
 
   // 1. Check for Terminal Statuses
-  if (status === "completed") return "completed";
+  if (
+    status === "completed" ||
+    status === "complete" ||
+    status === "finished" ||
+    status === "service_completed" ||
+    status === "ended"
+  ) {
+    return "completed";
+  }
   if (
     status === "cancelled" ||
     status === "cancalled" ||
@@ -23,29 +31,70 @@ function normalizeStatus(booking: any): BookingStatus {
   if (assignment === "scheduled" || status === "scheduled") return "scheduled";
 
   // 4. Check for Active / In-Progress Statuses
-  if (status === "in_progress") return "in_progress";
-
-  // 5. Check for Assigned / OTP Statuses
-  // If assignment is "searching", we stay on searching screen
-  if (assignment === "searching") return "searching";
-
-  //if (status === "pending") return "otp";
+  if (
+    status === "in_progress" ||
+    status === "inprogress" ||
+    status === "in-progress" ||
+    status === "service_started" ||
+    status === "service-started" ||
+    status === "started" ||
+    status === "service_in_progress" ||
+    status === "service-in-progress" ||
+    status === "work_in_progress" ||
+    status === "ongoing" ||
+    status === "working"
+  ) {
+    return "in_progress";
+  }
 
   if (
-    status === "otp" ||
+    status === "otp_verified" ||
+    status === "otp-verified" ||
+    status === "otpverified"
+  ) {
+    return "otp_verified";
+  }
+
+  // 5. Check for OTP Status
+  if (status === "otp" || status === "start_service_otp") return "otp";
+
+  // 6. Check for Arrived Status
+  if (status === "arrived" || status === "provider_arrived" || status === "servicer_arrived") {
+    return "provider_arrived";
+  }
+
+  // 7. Check for On The Way Status
+  if (status === "on_the_way" || status === "provider_on_the_way" || status === "servicer_on_the_way") {
+    return "provider_on_the_way";
+  }
+
+  // 8. Check for Started Trip Status
+  if (
+    status === "started_trip" ||
+    status === "trip_started" ||
+    status === "provider_started_trip" ||
+    status === "provider_started" ||
+    status === "servicer_started_trip"
+  ) {
+    return "provider_started_trip";
+  }
+
+  // 9. Check for Searching Status
+  if (assignment === "searching" || status === "searching") return "searching";
+
+  // 10. Check for Provider Accepted / Assigned Status
+  if (
     status === "accepted" ||
     status === "assigned" ||
     assignment === "assigned"
   ) {
-    // If technician is assigned, we go to OTP
-    // But if it is manually assigned and still in "assigned" status, we keep it as "assigned"
     if (booking.isManuallyAssigned && status === "assigned") {
       return "assigned";
     }
-    return "otp";
+    return "accepted";
   }
 
-  // 6. Default to Searching
+  // Default to Searching
   return "searching";
 }
 
@@ -107,6 +156,8 @@ export function mapBookingToBookingItem(
               : String(item.serviceCategoryId || ""),
           serviceCategoryName: String(catName),
           price: Number(item.price ?? item.cost ?? item.amount ?? 0),
+          originalPrice: item.originalPrice != null ? Number(item.originalPrice) : undefined,
+          offerPrice: item.offerPrice != null ? Number(item.offerPrice) : undefined,
           durationInMinutes:
             item.durationInMinutes != null ? Number(item.durationInMinutes) : undefined,
           employeeCount:
@@ -171,31 +222,137 @@ export function mapBookingToBookingItem(
     serviceCatName = "Home Service";
   }
 
-  const rawOtp = otp ?? booking.StartWorkOTP ?? booking.otp;
+  const rawOtp =
+    otp ??
+    booking.StartWorkOTP ??
+    booking.otp ??
+    booking.startWorkOtp ??
+    booking.startWorkOTP ??
+    booking.startOtp ??
+    booking.bookingOtp ??
+    booking.serviceOtp;
+
+  // Parse customer coordinates
+  let customerCoords: { latitude: number; longitude: number } | undefined;
+  const parsePair = (c1: any, c2: any) => {
+    const n1 = Number(c1);
+    const n2 = Number(c2);
+    if (!Number.isFinite(n1) || !Number.isFinite(n2) || (n1 === 0 && n2 === 0)) return undefined;
+    if (Math.abs(n1) > 90 && Math.abs(n2) <= 90) {
+      return { longitude: n1, latitude: n2 };
+    } else if (Math.abs(n2) > 90 && Math.abs(n1) <= 90) {
+      return { latitude: n1, longitude: n2 };
+    }
+    // Default GeoJSON convention: [longitude, latitude]
+    return { longitude: n1, latitude: n2 };
+  };
+
+  if (booking.location?.coordinates && Array.isArray(booking.location.coordinates) && booking.location.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.location.coordinates[0], booking.location.coordinates[1]);
+  } else if (booking.coordinates && Array.isArray(booking.coordinates) && booking.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.coordinates[0], booking.coordinates.length > 1 ? booking.coordinates[1] : undefined);
+  } else if (booking.addressDetails?.coordinates && Array.isArray(booking.addressDetails.coordinates) && booking.addressDetails.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.addressDetails.coordinates[0], booking.addressDetails.coordinates[1]);
+  } else if (booking.addressId?.location?.coordinates && Array.isArray(booking.addressId.location.coordinates) && booking.addressId.location.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.addressId.location.coordinates[0], booking.addressId.location.coordinates[1]);
+  } else if (booking.addressId?.coordinates && Array.isArray(booking.addressId.coordinates) && booking.addressId.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.addressId.coordinates[0], booking.addressId.coordinates[1]);
+  } else if (booking.userLocation?.coordinates && Array.isArray(booking.userLocation.coordinates) && booking.userLocation.coordinates.length >= 2) {
+    customerCoords = parsePair(booking.userLocation.coordinates[0], booking.userLocation.coordinates[1]);
+  } else if (booking.customerCoordinates?.latitude != null && booking.customerCoordinates?.longitude != null) {
+    customerCoords = {
+      latitude: Number(booking.customerCoordinates.latitude),
+      longitude: Number(booking.customerCoordinates.longitude),
+    };
+  } else if (booking.latitude != null && booking.longitude != null) {
+    customerCoords = {
+      latitude: Number(booking.latitude),
+      longitude: Number(booking.longitude),
+    };
+  } else if (booking.lat != null && booking.lng != null) {
+    customerCoords = {
+      latitude: Number(booking.lat),
+      longitude: Number(booking.lng),
+    };
+  } else if (booking.addressDetails?.latitude != null && booking.addressDetails?.longitude != null) {
+    customerCoords = {
+      latitude: Number(booking.addressDetails.latitude),
+      longitude: Number(booking.addressDetails.longitude),
+    };
+  } else if (booking.address?.latitude != null && booking.address?.longitude != null) {
+    customerCoords = {
+      latitude: Number(booking.address.latitude),
+      longitude: Number(booking.address.longitude),
+    };
+  }
+
+  // Parse provider coordinates
+  let providerCoords: { latitude: number; longitude: number } | undefined;
+  if (booking.servicerLocation?.coordinates && Array.isArray(booking.servicerLocation.coordinates) && booking.servicerLocation.coordinates.length >= 2) {
+    providerCoords = parsePair(booking.servicerLocation.coordinates[0], booking.servicerLocation.coordinates[1]);
+  } else if (booking.servicerCoordinates && Array.isArray(booking.servicerCoordinates) && booking.servicerCoordinates.length >= 2) {
+    providerCoords = parsePair(booking.servicerCoordinates[0], booking.servicerCoordinates[1]);
+  } else if (booking.providerCoordinates?.latitude != null && booking.providerCoordinates?.longitude != null) {
+    providerCoords = {
+      latitude: Number(booking.providerCoordinates.latitude),
+      longitude: Number(booking.providerCoordinates.longitude),
+    };
+  } else if (booking.servicerLocation?.latitude != null && booking.servicerLocation?.longitude != null) {
+    providerCoords = {
+      latitude: Number(booking.servicerLocation.latitude),
+      longitude: Number(booking.servicerLocation.longitude),
+    };
+  } else if (booking.technician?.location?.coordinates && Array.isArray(booking.technician.location.coordinates) && booking.technician.location.coordinates.length >= 2) {
+    providerCoords = parsePair(booking.technician.location.coordinates[0], booking.technician.location.coordinates[1]);
+  } else if (booking.primaryEmployee?.location?.coordinates && Array.isArray(booking.primaryEmployee.location.coordinates) && booking.primaryEmployee.location.coordinates.length >= 2) {
+    providerCoords = parsePair(booking.primaryEmployee.location.coordinates[0], booking.primaryEmployee.location.coordinates[1]);
+  }
 
   return {
     _id: String(booking._id),
+    bookingCode: booking.bookingCode || booking.bookingReference || (booking.bookingId && !/^[0-9a-fA-F]{24}$/.test(String(booking.bookingId)) ? String(booking.bookingId) : (String(booking._id).startsWith('GGM-') ? String(booking._id) : undefined)),
 
     serviceCategoryName: serviceCatName,
     totalPrice: totalPrice,
+    originalPrice: booking.originalPrice != null ? Number(booking.originalPrice) : undefined,
+    offerPrice: booking.offerPrice != null ? Number(booking.offerPrice) : undefined,
+    serviceId: booking.serviceId || booking.serviceCategoryId || undefined,
 
     dateLabel: booking.scheduleDateTime
-      ? new Date(booking.scheduleDateTime).toLocaleDateString()
+      ? new Date(booking.scheduleDateTime).toLocaleDateString(undefined, {
+          month: "short",
+          day: "numeric",
+          year: "numeric",
+        })
       : booking.createdAt
-        ? new Date(booking.createdAt).toLocaleDateString()
+        ? new Date(booking.createdAt).toLocaleDateString(undefined, {
+            month: "short",
+            day: "numeric",
+            year: "numeric",
+          })
         : booking.dateLabel || "",
 
     timeLabel: booking.scheduleDateTime
-      ? new Date(booking.scheduleDateTime).toLocaleTimeString()
+      ? new Date(booking.scheduleDateTime).toLocaleTimeString(undefined, {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+        })
       : booking.createdAt
-        ? new Date(booking.createdAt).toLocaleTimeString()
+        ? new Date(booking.createdAt).toLocaleTimeString(undefined, {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+          })
         : booking.timeLabel || "",
 
     address: booking.address || "",
 
     status: normalizeStatus(booking),
+    ...(booking.capacityCheckout && { capacityCheckout: booking.capacityCheckout }),
 
-    otp: rawOtp != null ? String(rawOtp) : undefined,
+    otp: booking.capacityCheckout ? (booking.otp != null ? String(booking.otp) : undefined) :
+      (rawOtp != null ? String(rawOtp) : undefined),
 
     name: techName ? String(techName) : undefined,
     rating: techRating != null ? Number(techRating) : undefined,
@@ -206,16 +363,62 @@ export function mapBookingToBookingItem(
       booking.primaryEmployee?.phoneNo ||
       booking.primaryEmployee?.phoneno ||
       booking.externalTechnicianPhone ||
+      booking.technicianPhone ||
+      booking.phone ||
+      undefined,
+    receiverPhone:
+      booking.receiverPhone ||
+      booking.addressDetails?.receiverPhone ||
+      booking.addressId?.receiverPhone ||
+      booking.contactPhone ||
+      booking.userPhone ||
+      booking.user?.phoneNo ||
+      booking.user?.phone ||
+      booking.phoneNo ||
+      booking.phoneNumber ||
+      undefined,
+    userPhone:
+      booking.userPhone ||
+      booking.user?.phoneNo ||
+      booking.user?.phone ||
+      booking.phoneNo ||
+      booking.phoneNumber ||
       undefined,
     eta: booking.eta || booking.location?.eta || undefined,
+    customerCoordinates: customerCoords,
+    providerCoordinates: providerCoords,
     cartItems: rawCartItems,
 
     extraServices: rawExtraServices,
 
     isScheduled: Boolean(booking.isScheduled),
-    scheduleDateTime: booking.scheduledAt ?? booking.scheduleDateTime,
-    durationInMinutes:
-      booking.durationInMinutes != null ? Number(booking.durationInMinutes) : 0,
+    scheduleDateTime: booking.capacityCheckout?.serviceStartsAt ?? booking.scheduledAt ?? booking.scheduleDateTime,
+    createdAt: booking.createdAt,
+    durationInMinutes: (() => {
+      if (booking.durationInMinutes != null && Number(booking.durationInMinutes) > 0) {
+        return Number(booking.durationInMinutes);
+      }
+      if (booking.workingHours != null && Number(booking.workingHours) > 0) {
+        const wh = Number(booking.workingHours);
+        return wh > 12 ? wh : wh * 60;
+      }
+      const cartDuration = rawCartItems.reduce(
+        (acc: number, it: any) => acc + (Number(it.durationInMinutes || 0) * Number(it.quantity || 1)),
+        0
+      );
+      if (cartDuration > 0) return cartDuration;
+      return 60;
+    })(),
+    serviceStartTime:
+      booking.serviceStartTime ||
+      booking.startedAt ||
+      booking.serviceStartedAt ||
+      booking.jobStartedAt ||
+      booking.timerDetails?.startTime ||
+      booking.timer?.startTime ||
+      booking.serviceTimer?.startTime ||
+      booking.timerStatus?.startTime,
+    serviceTimer: booking.timerDetails || booking.serviceTimer || booking.timer || booking.timerStatus,
     paymentStatus: booking.paymentStatus ? String(booking.paymentStatus).toLowerCase() : undefined,
     assignmentStatus: booking.assignmentStatus
       ? String(booking.assignmentStatus).toUpperCase()
@@ -234,5 +437,30 @@ export function mapBookingToBookingItem(
       : undefined,
     cancelReason: booking.cancelReason || booking.cancellationReason || undefined,
     convenienceFee: booking.convenienceFee != null ? Number(booking.convenienceFee) : undefined,
+    isReviewed: Boolean(
+      booking.isReviewed ||
+      booking.reviewed ||
+      booking.hasReviewed ||
+      booking.reviewSubmitted ||
+      booking.userRating != null ||
+      booking.ratingGiven != null ||
+      booking.customerRating != null ||
+      (booking.review && (typeof booking.review === 'object' ? booking.review.rating != null : true)) ||
+      booking.reviewId
+    ),
+    userRating:
+      booking.userRating != null
+        ? Number(booking.userRating)
+        : booking.ratingGiven != null
+        ? Number(booking.ratingGiven)
+        : typeof booking.review === 'object' && booking.review?.rating != null
+        ? Number(booking.review.rating)
+        : undefined,
+    userReview:
+      typeof booking.review === 'object'
+        ? booking.review?.comment || booking.review?.review
+        : typeof booking.review === 'string'
+        ? booking.review
+        : booking.comment || booking.userReview || undefined,
   };
 }
