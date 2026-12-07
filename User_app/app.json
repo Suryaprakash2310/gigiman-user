@@ -2,7 +2,7 @@
   "expo": {
     "name": "Gigiman",
     "slug": "gigi-user",
-    "version": "1.0.2",      //android: 1.1.0, ios: 1.0.2
+    "version": "1.0.3",      //android: 1.1.0, ios: 1.0.3
     "orientation": "portrait",
     "icon": "./assets/images/logogigi.png",
     "notification": {
@@ -13,7 +13,7 @@
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "ios": {
-      "supportsTablet": true,
+      "supportsTablet": false,
       "bundleIdentifier": "com.suryaprakash23.gigiuser",
       "googleServicesFile": "./GoogleService-Info.plist",
       "entitlements": {
