@@ -11,6 +11,7 @@ import { ScheduleDetails } from '../../types/recurring';
 import PrimaryButton from '../../components/recurring/PrimaryButton';
 import CalendarModal from '../../components/ui/CalendarModal';
 import apiClient from '@/src/api/client';
+import { blockNewBooking } from '@/src/features/appUpdate/runtime';
 import { useAuthContext } from '@/src/context/AuthContext';
 import { injectRazorpayData } from '@/src/utils/razorpayInjector';
 import { razorpayHTML, handlePaymentShouldStartLoadWithRequest } from '@/src/utils/razorpayTemplate';
@@ -158,6 +159,7 @@ export default function RecurringBooking() {
   };
 
   const handleConfirm = async () => {
+    if (!editPlanId && blockNewBooking()) return;
     const finalWeekdays = frequency === 'everyday'
       ? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
       : selectedDays;

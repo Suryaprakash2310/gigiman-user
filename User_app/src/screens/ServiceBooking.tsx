@@ -56,10 +56,13 @@ import { CheckoutPanel } from '@/src/features/homeHelper/CheckoutPanel';
 import { checkoutBookingTab, checkoutRequest, confirmedCheckout, takeConfirmedCheckout } from '@/src/features/homeHelper/checkout';
 import { availabilityError, bookingFlow, calendarDate, calendarKey, istDate, readPaymentMessage, regionSlug, selectedAvailableSlot } from '@/src/features/homeHelper/contract';
 import { useActiveBookingScreen, useHomeHelperAvailability } from '@/src/features/homeHelper/useAvailability';
+import { blockNewBooking } from '@/src/features/appUpdate/runtime';
 import { useHomeHelperCheckout } from '@/src/features/homeHelper/useCheckout';
 import { mapBookingToBookingItem } from '@/src/utils/mapBooking';
 
 import { isComingSoon } from '@/src/utils/serviceStatus';
+
+const canStartCheckout = () => !blockNewBooking();
 
 type Nav = BottomTabNavigationProp<AppTabsParamList, 'BookingTab'>;
 
@@ -240,7 +243,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     setV2Selection(undefined);
     availability.invalidate();
   }, [availability.invalidate]);
-  const checkout = useHomeHelperCheckout(user?._id, accessToken, screenActive, clearV2Slot);
+  const checkout = useHomeHelperCheckout(user?._id, accessToken, screenActive, clearV2Slot, canStartCheckout);
   const confirmed = confirmedCheckout(checkout.attempt, checkout.booking);
   const handedOffCheckout = useRef<string | undefined>(undefined);
   const checkedConfirmation = useRef<string | undefined>(undefined);
@@ -772,6 +775,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       Alert.alert('Checkout status', 'Check the saved checkout before starting another booking.');
       return;
     }
+    if (blockNewBooking()) return;
     const isRegionAllowedLocal = 
       user?.isRegionAllowed !== false && 
       user?.regionAllowed !== false && 
@@ -880,6 +884,10 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
   const handleConfirmAndPay = async () => {
     if (booking || paying || checkout.busy || v2Opening.current || !category || !user?._id || !selectedAddress) return;
+    if (blockNewBooking()) {
+      setShowPaymentSummarySheet(false);
+      return;
+    }
 
     try {
       setBooking(true);

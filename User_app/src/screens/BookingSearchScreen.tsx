@@ -13,15 +13,12 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { BookingAPI } from "@/src/api/booking.api";
+import CancellationModal from "@/src/components/CancellationModal";
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
-import { BookingAPI } from "@/src/api/booking.api";
 import { useTheme } from "@/src/theme/useTheme";
-import api from "../api/client";
-// import { BookingAPI } from "../api/booking.api";
-import { mapBookingToBookingItem } from "../utils/mapBooking";
-import CancellationModal from "@/src/components/CancellationModal";
 
 type Route = RouteProp<BookingParamList, "Searching">;
 
@@ -234,12 +231,14 @@ export default function BookingSearchScreen() {
   const cancelInFlight = useRef(false);
   const handleCancelConfirm = async (reason: string) => {
     if (cancelInFlight.current) return;
+
+    cancelInFlight.current = true;
     setCancelModalVisible(false);
     if (!allowLegacyEvent(bookingId)) {
+      cancelInFlight.current = false;
       navigation.replace("BookingDetails", { bookingId });
       return;
     }
-    cancelInFlight.current = true;
     try {
       await BookingAPI.cancelBooking(bookingId, reason);
     } catch {
