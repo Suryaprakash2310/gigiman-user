@@ -46,10 +46,29 @@ export const getCurrentLocation = async (): Promise<{ latitude: number; longitud
     console.warn("Error checking location services:", e);
   }
 
+  // Fast path: return a recent cached location immediately instead of blocking on a fresh GPS fix
   try {
-    const location = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.Balanced,
-    });
+    const recent = await Location.getLastKnownPositionAsync({ maxAge: 120000 });
+    if (recent?.coords) {
+      return {
+        latitude: recent.coords.latitude,
+        longitude: recent.coords.longitude,
+      };
+    }
+  } catch {
+    // Ignore last-known lookup errors and fall back to active GPS
+  }
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const location = await Promise.race([
+      Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.Balanced,
+      }),
+      new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("Location request timed out")), 4000);
+      }),
+    ]);
 
     if (location?.coords) {
       return {
@@ -58,7 +77,7 @@ export const getCurrentLocation = async (): Promise<{ latitude: number; longitud
       };
     }
   } catch (err) {
-    console.warn("getCurrentPositionAsync failed, trying last known position:", err);
+    console.warn("getCurrentPositionAsync failed or timed out, trying last known position:", err);
     const lastKnown = await Location.getLastKnownPositionAsync();
     if (lastKnown?.coords) {
       return {
@@ -67,6 +86,8 @@ export const getCurrentLocation = async (): Promise<{ latitude: number; longitud
       };
     }
     throw new Error("Unable to fetch GPS location. Please check your GPS settings.");
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 
   throw new Error("Unable to fetch location");

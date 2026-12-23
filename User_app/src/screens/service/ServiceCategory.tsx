@@ -3,11 +3,19 @@ import CategoryCard from '@/src/components/service/CategoryCard';
 import CategoryCardSkeleton from '@/src/components/service/CategoryCardSkeleton';
 import AppHeader from '@/src/components/ui/AppHeader';
 import AppText from '@/src/components/ui/AppText';
+import { useAuthContext } from '@/src/context/AuthContext';
+import { useBooking } from '@/src/context/BookingContext';
 import { useCartContext } from '@/src/context/CartContext';
 import { useTheme } from '@/src/theme/useTheme';
+import {
+  countUserBookings,
+  extractNewUserOfferConfig,
+  NewUserOfferConfig,
+  resolveNewUserPricing,
+} from '@/src/utils/newUserPricing';
 import { isComingSoon, sortServicesByAvailability } from '@/src/utils/serviceStatus';
 import { Ionicons } from '@expo/vector-icons';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   FlatList,
@@ -31,6 +39,12 @@ interface CategoryItem {
   durationInMinutes?: number;
   employeeCount?: number;
   status?: string;
+  newUserOffer?: NewUserOfferConfig;
+  newUserPricing?: NewUserOfferConfig;
+  newUserBookingLimit?: number;
+  newUserPrice?: number;
+  newUserDiscountPercent?: number;
+  newUserDiscountAmount?: number;
 }
 
 interface CategoryState {
@@ -47,7 +61,21 @@ export default function ServiceCategory({ route, navigation }: any) {
   const insets = useSafeAreaInsets();
   const safeTop = insets.top > 0 ? insets.top : (Platform.OS === 'android' ? (StatusBar.currentHeight || 28) : 20);
 
+  const { user } = useAuthContext();
+  const { bookings } = useBooking();
   const { cartItems, addToCart, fetchCart } = useCartContext();
+
+  const [responseOfferConfig, setResponseOfferConfig] = useState<NewUserOfferConfig | null>(null);
+  const [backendUserBookingCount, setBackendUserBookingCount] = useState<number | null>(null);
+
+  const userBookingCount = useMemo(
+    () =>
+      countUserBookings(
+        bookings,
+        backendUserBookingCount ?? (user as any)?.bookingCount ?? (user as any)?.totalBookings
+      ),
+    [bookings, backendUserBookingCount, user]
+  );
 
   const [state, setState] = useState<CategoryState>({
     items: [],
@@ -60,6 +88,53 @@ export default function ServiceCategory({ route, navigation }: any) {
     loadCategories();
   }, [serviceName, domainId]);
 
+  const hydrateItemOfferConfigs = useCallback(
+    async (items: CategoryItem[], topLevelOffer: NewUserOfferConfig | null) => {
+      const missingIds = items
+        .filter((item) => !extractNewUserOfferConfig(item, topLevelOffer))
+        .map((item) => item._id);
+
+      if (missingIds.length === 0) return;
+
+      const results = await Promise.allSettled(
+        missingIds.map((id) => ServiceAPI.getServiceCategoryByIdAPI(id))
+      );
+
+      const offerById = new Map<string, NewUserOfferConfig>();
+      let resolvedCount: number | null = null;
+
+      results.forEach((result, idx) => {
+        if (result.status !== 'fulfilled' || !result.value) return;
+        const detail = result.value;
+        if (typeof detail.userBookingCount === 'number') {
+          resolvedCount = detail.userBookingCount;
+        }
+        const cfg = extractNewUserOfferConfig(
+          detail.serviceCategory,
+          extractNewUserOfferConfig(detail)
+        );
+        if (cfg) {
+          offerById.set(missingIds[idx], cfg);
+        }
+      });
+
+      if (resolvedCount !== null) {
+        setBackendUserBookingCount(resolvedCount);
+      }
+
+      if (offerById.size > 0) {
+        setState((prev) => ({
+          ...prev,
+          items: prev.items.map((item) => {
+            const cfg = offerById.get(item._id);
+            return cfg ? { ...item, newUserOffer: cfg } : item;
+          }),
+        }));
+      }
+    },
+    []
+  );
+
   const loadCategories = useCallback(async () => {
     try {
       setState((prev) => ({ ...prev, loading: true, error: null }));
@@ -70,11 +145,17 @@ export default function ServiceCategory({ route, navigation }: any) {
         const svc = services.find((s: any) => s.serviceName === serviceName);
         const cats = (svc?.serviceCategory || []) as CategoryItem[];
         const sortedCats = sortServicesByAvailability(cats);
+        const topLevelOffer = extractNewUserOfferConfig(svc, extractNewUserOfferConfig(res));
+        setResponseOfferConfig(topLevelOffer);
+        if (typeof res?.userBookingCount === 'number') {
+          setBackendUserBookingCount(res.userBookingCount);
+        }
         setState((prev) => ({
           ...prev,
           items: sortedCats,
           loading: false,
         }));
+        void hydrateItemOfferConfigs(sortedCats, topLevelOffer);
         return;
       }
 
@@ -83,12 +164,18 @@ export default function ServiceCategory({ route, navigation }: any) {
         (c: any) => c.parentServiceName === serviceName
       ) as CategoryItem[];
       const sortedFiltered = sortServicesByAvailability(filtered);
+      const topLevelOffer = extractNewUserOfferConfig(res);
+      setResponseOfferConfig(topLevelOffer);
+      if (typeof res?.userBookingCount === 'number') {
+        setBackendUserBookingCount(res.userBookingCount);
+      }
 
       setState((prev) => ({
         ...prev,
         items: sortedFiltered,
         loading: false,
       }));
+      void hydrateItemOfferConfigs(sortedFiltered, topLevelOffer);
     } catch (err) {
       console.error('Error loading categories:', err);
       setState((prev) => ({
@@ -97,7 +184,7 @@ export default function ServiceCategory({ route, navigation }: any) {
         error: 'Failed to load categories. Please try again.',
       }));
     }
-  }, [serviceName, domainId]);
+  }, [serviceName, domainId, hydrateItemOfferConfigs]);
 
   const handleRefresh = useCallback(async () => {
     setState((prev) => ({ ...prev, refreshing: true }));
@@ -114,12 +201,15 @@ export default function ServiceCategory({ route, navigation }: any) {
         Alert.alert('Coming Soon', 'This service is coming soon and cannot be booked yet.');
         return;
       }
+      const itemOfferConfig = extractNewUserOfferConfig(item, responseOfferConfig);
       navigation.navigate('Booking', {
         serviceCategoryId: item._id,
-        serviceData: item,
+        serviceData: itemOfferConfig
+          ? { ...item, newUserOffer: itemOfferConfig }
+          : item,
       });
     },
-    [navigation]
+    [navigation, responseOfferConfig]
   );
 
   const handleAddToCart = useCallback(
@@ -220,24 +310,42 @@ export default function ServiceCategory({ route, navigation }: any) {
           style={{ flex: 1 }}
           data={state.items}
           keyExtractor={(item) => item._id}
-          renderItem={({ item, index }) => (
-            <CategoryCard
-              id={item._id}
-              image={item.servicecategoryImage || (item as any).categoryImage || (item as any).serviceImage || (item as any).image}
-              title={item.serviceCategoryName}
-              description={item.description}
-              price={item.price}
-              originalPrice={item.originalPrice}
-              offerPrice={item.offerPrice}
-              duration={item.durationInMinutes}
-              employeeCount={item.employeeCount}
-              status={item.status}
-              onPress={() => handleCategoryPress(item)}
-              onAddToCart={() => handleAddToCart(item)}
-              isAdded={cartItems.some((cart) => cart.serviceCategoryId === item._id)}
-              index={index}
-            />
-          )}
+          renderItem={({ item, index }) => {
+            const basePrice = item.offerPrice != null ? Number(item.offerPrice) : Number(item.price || 0);
+            const itemOfferConfig = extractNewUserOfferConfig(item, responseOfferConfig);
+            const itemNewUserPricing = resolveNewUserPricing(
+              basePrice,
+              1,
+              userBookingCount,
+              itemOfferConfig
+            );
+            const isNewUserEligible = itemNewUserPricing.isEligible;
+            const displayPrice = isNewUserEligible ? itemNewUserPricing.unitPrice : item.price;
+            const displayOfferPrice = isNewUserEligible ? itemNewUserPricing.unitPrice : item.offerPrice;
+            const displayOriginalPrice = isNewUserEligible
+              ? Math.max(Number(item.originalPrice || 0), Number(item.price || 0))
+              : item.originalPrice;
+
+            return (
+              <CategoryCard
+                id={item._id}
+                image={item.servicecategoryImage || (item as any).categoryImage || (item as any).serviceImage || (item as any).image}
+                title={item.serviceCategoryName}
+                description={item.description}
+                price={displayPrice}
+                originalPrice={displayOriginalPrice}
+                offerPrice={displayOfferPrice}
+                isNewUserCost={isNewUserEligible}
+                duration={item.durationInMinutes}
+                employeeCount={item.employeeCount}
+                status={item.status}
+                onPress={() => handleCategoryPress(item)}
+                onAddToCart={() => handleAddToCart(item)}
+                isAdded={cartItems.some((cart) => cart.serviceCategoryId === item._id)}
+                index={index}
+              />
+            );
+          }}
           ListHeaderComponent={renderHeader}
           ListEmptyComponent={renderEmptyOrError}
           refreshControl={

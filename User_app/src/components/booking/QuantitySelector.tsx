@@ -64,8 +64,8 @@ const QuantitySelector: React.FC<QuantitySelectorProps> = ({
   return (
     <View style={styles.container}>
       <View style={styles.details}>
-        <AppText weight="semibold" size="small">{label}</AppText>
-        <AppText size="caption" color="textMuted">Max {maxQuantity}</AppText>
+        <AppText weight="semibold" size="body" style={styles.labelText}>{label}</AppText>
+        <AppText size="small" color="textMuted">Max {maxQuantity}</AppText>
       </View>
 
       <View style={styles.stepper}>
@@ -77,7 +77,7 @@ const QuantitySelector: React.FC<QuantitySelectorProps> = ({
           activeOpacity={0.7}
           style={[styles.stepButton, isMinned && styles.stepButtonDisabled]}
         >
-          <Ionicons name="remove" size={18} color={controlColor} />
+          <Ionicons name="remove" size={22} color={controlColor} />
         </TouchableOpacity>
 
         <Animated.View style={[styles.count, animatedCountStyle]}>
@@ -94,7 +94,7 @@ const QuantitySelector: React.FC<QuantitySelectorProps> = ({
           activeOpacity={0.7}
           style={[styles.stepButton, isMaxed && styles.stepButtonDisabled]}
         >
-          <Ionicons name="add" size={18} color={controlColor} />
+          <Ionicons name="add" size={22} color={controlColor} />
         </TouchableOpacity>
       </View>
     </View>
@@ -106,8 +106,8 @@ const createStyles = (theme: AppTheme) =>
     container: {
       marginHorizontal: 16,
       marginBottom: theme.spacing.md,
-      paddingHorizontal: theme.spacing.md,
-      paddingVertical: theme.spacing.sm,
+      paddingHorizontal: theme.spacing.lg,
+      paddingVertical: theme.spacing.md,
       flexDirection: 'row',
       flexWrap: 'wrap',
       alignItems: 'center',
@@ -118,9 +118,12 @@ const createStyles = (theme: AppTheme) =>
       borderColor: theme.colors.border,
     },
     details: {
-      flexBasis: 88,
+      flexBasis: 100,
       flexGrow: 1,
-      gap: 2,
+      gap: 3,
+    },
+    labelText: {
+      fontSize: 15,
     },
     stepper: {
       flexDirection: 'row',
@@ -132,8 +135,8 @@ const createStyles = (theme: AppTheme) =>
       borderColor: theme.colors.border,
     },
     stepButton: {
-      width: 44,
-      height: 44,
+      width: 50,
+      height: 50,
       alignItems: 'center',
       justifyContent: 'center',
       borderRadius: theme.radius.md,
@@ -142,10 +145,11 @@ const createStyles = (theme: AppTheme) =>
       opacity: 0.35,
     },
     count: {
-      minWidth: 24,
+      minWidth: 34,
       alignItems: 'center',
     },
     countText: {
+      fontSize: 17,
       color: theme.dark ? theme.colors.text : theme.colors.primary,
       fontVariant: ['tabular-nums'],
     },

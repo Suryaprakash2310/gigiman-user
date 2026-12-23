@@ -34,13 +34,16 @@ import { initiateMaskedCall } from "@/src/api/call.api";
 import { CategoryService, ServiceAPI } from "@/src/api/service.api";
 import BookingDetailsCard from "@/src/components/BookingDetailsCard";
 import BookingProcessTracker from "@/src/components/BookingProcessTracker";
-import LiveTrackingMap from "@/src/components/LiveTrackingMap";
 import AppCard from "@/src/components/ui/AppCard";
 import AppText from "@/src/components/ui/AppText";
 import { useBooking } from "@/src/context/BookingContext";
 import { BookingParamList } from "@/src/navigation/stacks/BookingStack";
 import { useTheme } from "@/src/theme/useTheme";
 import { FEES } from "@/src/utils/enums/Fees";
+import {
+  getRemainingPaymentAmount,
+  hasApprovedExtraServices,
+} from "@/src/utils/bookingPayment";
 import { CheckoutStatusText, CheckoutTerms } from '@/src/features/homeHelper/CheckoutPanel';
 import { cancelCheckout, checkoutTransport } from '@/src/features/homeHelper/api';
 import { canPay, checkoutStatus } from '@/src/features/homeHelper/contract';
@@ -50,7 +53,6 @@ import AppHeader from "../components/ui/AppHeader";
 import { useAuth } from "../hook/useAuth";
 import CancellationModal from "@/src/components/CancellationModal";
 import ServiceTimerCard from "@/src/components/booking/ServiceTimerCard";
-import { BookingLocationMap } from "@/src/components/booking";
 import { socket } from "../socket/socket";
 import AppButton from "../components/ui/AppButton";
 
@@ -62,8 +64,8 @@ export default function BookingOtp() {
   const { user, accessToken } = useAuth();
   const insets = useSafeAreaInsets();
   const route = useRoute<DetailsRoute>();
-  const { bookingId, activeTab } = route.params;
-  const { getBookingById, upsertBooking, updateBookingItem, refreshBooking, watchBooking, allowLegacyEvent } = useBooking();
+  const { bookingId, activeTab, openPayment } = route.params;
+  const { getBookingById, upsertBooking, updateBookingItem, refreshBooking, refreshBookings, watchBooking, allowLegacyEvent } = useBooking();
 
   const [loading, setLoading] = useState(true);
   const booking = getBookingById(bookingId);
@@ -86,18 +88,30 @@ export default function BookingOtp() {
   }, [bookingId, isCapacity, user?._id]));
 
   const fee = booking?.convenienceFee ?? FEES.CONVENIENCE_FEE;
+  const remainingPaymentAmount = getRemainingPaymentAmount(booking);
+  const hasExtraServices = hasApprovedExtraServices(booking);
 
   const paymentAmount = booking
-    ? booking.paymentStatus === 'partially_paid' && booking.remainingAmount && booking.remainingAmount > 0
-      ? booking.remainingAmount
+    ? remainingPaymentAmount > 0
+      ? remainingPaymentAmount
       : ((booking.totalPrice ?? 0) + fee)
     : 0;
 
   const paymentLabel = booking
-    ? booking.paymentStatus === 'partially_paid'
+    ? remainingPaymentAmount > 0 || booking.paymentStatus === 'partially_paid'
       ? 'Remaining Balance'
       : 'Total Amount'
     : '';
+
+  const canShowBalancePayment = Boolean(
+    booking &&
+      !loading &&
+      (remainingPaymentAmount > 0 ||
+        (isLegacy &&
+          !booking.capacityCheckout &&
+          !['paid', 'completed'].includes(booking.paymentStatus || '') &&
+          paymentAmount > 0))
+  );
 
   const isScheduledBooking = !!(booking && (booking.isScheduled || booking.status === 'scheduled' || booking.scheduleDateTime));
   const isServiceAccepted = !!(
@@ -127,6 +141,18 @@ export default function BookingOtp() {
 
   // Payment states for Remaining Balance
   const [showPaymentSheet, setShowPaymentSheet] = useState(false);
+  const autoOpenedPaymentRef = React.useRef(false);
+
+  useEffect(() => {
+    autoOpenedPaymentRef.current = false;
+  }, [bookingId, openPayment]);
+
+  useEffect(() => {
+    if (openPayment && canShowBalancePayment && !autoOpenedPaymentRef.current) {
+      autoOpenedPaymentRef.current = true;
+      setShowPaymentSheet(true);
+    }
+  }, [openPayment, canShowBalancePayment]);
   const [paymentMethodType, setPaymentMethodType] = useState<'CARD' | 'UPI'>('CARD');
   const [cardNumber, setCardNumber] = useState('');
   const [cardExpiry, setCardExpiry] = useState('');
@@ -288,28 +314,59 @@ export default function BookingOtp() {
       const updatedPrice = Number(booking.totalPrice || 0) + addedTotalPrice;
       const updatedDuration = Number(booking.durationInMinutes || 0) + addedDuration;
 
-      let updatedRemainingAmount = booking.remainingAmount;
-      if (booking.paymentStatus === 'partially_paid' || (booking.advanceAmount != null && booking.advanceAmount > 0)) {
-        const advance = Number(booking.advanceAmount || 0);
-        updatedRemainingAmount = Math.max(0, updatedPrice - advance);
+      let updatedRemainingAmount = Number(booking.remainingAmount || 0);
+      let updatedPaymentStatus = booking.paymentStatus;
+      if (addedTotalPrice > 0) {
+        if (booking.paymentStatus === 'partially_paid' || updatedRemainingAmount > 0) {
+          updatedRemainingAmount = updatedRemainingAmount + addedTotalPrice;
+          updatedPaymentStatus = 'partially_paid';
+        } else if (
+          booking.paymentStatus === 'paid' ||
+          booking.paymentStatus === 'completed' ||
+          booking.capacityCheckout?.paymentState === 'CONFIRMED'
+        ) {
+          updatedRemainingAmount = addedTotalPrice;
+          updatedPaymentStatus = 'partially_paid';
+        } else if (booking.advanceAmount != null && booking.advanceAmount > 0) {
+          const advance = Number(booking.advanceAmount || 0);
+          updatedRemainingAmount = Math.max(0, updatedPrice - advance);
+          updatedPaymentStatus = 'partially_paid';
+        }
       }
 
       updateBookingItem(rawBookingId, {
         extraServices: updatedExtras,
         totalPrice: updatedPrice,
         remainingAmount: updatedRemainingAmount,
+        paymentStatus: updatedPaymentStatus,
         durationInMinutes: updatedDuration,
       });
 
-      // 4. Refetch booking details from server
-      await fetchBooking();
+      // 4. Refetch booking details from server and sync booking tab list
+      await fetchBooking(true);
+      void refreshBookings();
 
       setShowAddExtraModal(false);
       setSelectedExtras({});
       Alert.alert("Success", "Extra service added to your ongoing booking!");
     } catch (error: any) {
       console.error("[Flow Error] Error adding extra service:", error);
-      Alert.alert("Error", error?.message || "Failed to add extra service. Please try again.");
+      const serverMessage = error?.response?.data?.message;
+      const messageStr = String(serverMessage || '');
+      const isProtectedBooking = /protected/i.test(messageStr);
+      const isSlotConflict = !isProtectedBooking && /slot not available/i.test(messageStr);
+      Alert.alert(
+        isProtectedBooking
+          ? "Not Supported"
+          : isSlotConflict
+            ? "Slot Not Available"
+            : "Error",
+        isProtectedBooking
+          ? "Extra services are not supported for protected bookings."
+          : isSlotConflict
+            ? "Slot not available. The technician already has another booking in the next slot."
+            : (serverMessage || error?.message || "Failed to add extra service. Please try again.")
+      );
     } finally {
       setSubmittingExtra(false);
     }
@@ -357,7 +414,9 @@ export default function BookingOtp() {
         setPaymentHtml(null);
         setShowPaymentSheet(false);
         resetPaymentSheetFields();
-        await fetchBooking();
+        setPaying(false);
+        await fetchBooking(true);
+        void refreshBookings();
       } else {
         throw new Error(successRes.data?.message || "Failed to confirm payment on backend");
       }
@@ -372,18 +431,27 @@ export default function BookingOtp() {
 
   const handleBalancePaymentOnline = async () => {
     try {
-      if (paying || !isLegacy) return;
+      if (paying) return;
+      if (!isLegacy && remainingPaymentAmount <= 0) return;
       setPaying(true);
       const current = await refreshBooking(bookingId, true);
-      if (!current || current.capacityCheckout || ["paid", "completed", "refunded"].includes(current.paymentStatus || "") ||
-        current.status === "cancelled") {
+      const currentRemaining = getRemainingPaymentAmount(current);
+      const canPayLegacyFull =
+        Boolean(
+          current &&
+            isLegacy &&
+            !current.capacityCheckout &&
+            !["paid", "completed", "refunded"].includes(current.paymentStatus || "") &&
+            current.status !== "cancelled"
+        );
+      if (!current || (currentRemaining <= 0 && !canPayLegacyFull)) {
         setShowPaymentSheet(false);
         setPaying(false);
         return;
       }
 
       // Create order via backend
-      const payType = current.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
+      const payType = currentRemaining > 0 || current.paymentStatus === 'partially_paid' ? 'BALANCE' : 'FULL';
       const response = await api.post(`/booking/createorder/${bookingId}`, { paymentType: payType });
       const { keyId, orderId, amount } = response.data;
 
@@ -446,7 +514,8 @@ export default function BookingOtp() {
         ...currentBooking,
         pendingServiceProposal: null,
       });
-      await fetchBooking();
+      await fetchBooking(true);
+      void refreshBookings();
     } finally {
       setServiceActionLoading(false);
     }
@@ -512,7 +581,8 @@ export default function BookingOtp() {
         ...currentBooking,
         pendingServiceProposal: null,
       });
-      await fetchBooking();
+      await fetchBooking(true);
+      void refreshBookings();
     } finally {
       setServiceActionLoading(false);
     }
@@ -532,8 +602,6 @@ export default function BookingOtp() {
     isTimeBased?: boolean;
     timerStatus?: string;
     remainingSeconds?: number;
-    extraRemainingSeconds?: number;
-    overtimeSeconds?: number;
     totalDurationMinutes?: number;
     startTime?: string | number;
   } | null>(null);
@@ -580,7 +648,6 @@ export default function BookingOtp() {
 
     let remainingSecs = data.remainingSeconds != null ? Number(data.remainingSeconds) : undefined;
     let timerStatus = data.timerStatus || data.status || "RUNNING";
-    let overtimeSecs = Number(data.overtimeSeconds || 0);
 
     // If remainingSeconds was directly provided from server/socket, infer startTime to synchronize clock
     if (remainingSecs != null && !startStr) {
@@ -600,14 +667,9 @@ export default function BookingOtp() {
         if (elapsedSecs < totalSecs) {
           remainingSecs = totalSecs - elapsedSecs;
           timerStatus = "RUNNING";
-        } else if (elapsedSecs < totalSecs + 600) {
-          remainingSecs = 0;
-          timerStatus = "EXTRA_TIME_RUNNING";
-          remainingSecs = (totalSecs + 600) - elapsedSecs;
         } else {
           remainingSecs = 0;
-          timerStatus = "OVERTIME_RUNNING";
-          overtimeSecs = elapsedSecs - (totalSecs + 600);
+          timerStatus = "COMPLETED";
         }
       }
     }
@@ -616,12 +678,15 @@ export default function BookingOtp() {
       remainingSecs = totalSecs;
     }
 
+    if (remainingSecs <= 0) {
+      remainingSecs = 0;
+      timerStatus = "COMPLETED";
+    }
+
     return {
       isTimeBased: true,
       timerStatus,
       remainingSeconds: Math.max(0, Number(remainingSecs)),
-      extraRemainingSeconds: timerStatus === "EXTRA_TIME_RUNNING" ? Math.max(0, Number(remainingSecs)) : 600,
-      overtimeSeconds: overtimeSecs,
       totalDurationMinutes: durationMins,
       startTime: startStr,
     };
@@ -638,29 +703,19 @@ export default function BookingOtp() {
     }
     let timerStatus = "RUNNING";
     let remainingSecs = totalSecs;
-    let extraRemainingSecs = 600;
-    let overtimeSecs = 0;
 
     if (elapsedSecs < totalSecs) {
       remainingSecs = totalSecs - elapsedSecs;
       timerStatus = "RUNNING";
-    } else if (elapsedSecs < totalSecs + 600) {
-      remainingSecs = 0;
-      extraRemainingSecs = (totalSecs + 600) - elapsedSecs;
-      timerStatus = "EXTRA_TIME_RUNNING";
     } else {
       remainingSecs = 0;
-      extraRemainingSecs = 0;
-      overtimeSecs = elapsedSecs - (totalSecs + 600);
-      timerStatus = "OVERTIME_RUNNING";
+      timerStatus = "COMPLETED";
     }
 
     return {
       isTimeBased: true,
       timerStatus,
       remainingSeconds: remainingSecs,
-      extraRemainingSeconds: extraRemainingSecs,
-      overtimeSeconds: overtimeSecs,
       totalDurationMinutes: duration,
       startTime: startStr,
     };
@@ -706,7 +761,8 @@ export default function BookingOtp() {
           totalPrice: updatedPrice,
           durationInMinutes: updatedDuration,
         });
-        fetchBooking();
+        void fetchBooking(true);
+        void refreshBookings();
       }
 
       if (data.status === "REJECTED" || data.status === "rejected") {
@@ -804,7 +860,6 @@ export default function BookingOtp() {
     socket.on("timer-update", onTimerStatus);
     socket.on("timer-tick", onTimerStatus);
     socket.on("service-timer", onTimerStatus);
-    socket.on("extra-timer-extended", onTimerStatus);
 
     return () => {
       controller.abort();
@@ -814,9 +869,52 @@ export default function BookingOtp() {
       socket.off("timer-update", onTimerStatus);
       socket.off("timer-tick", onTimerStatus);
       socket.off("service-timer", onTimerStatus);
-      socket.off("extra-timer-extended", onTimerStatus);
     };
   }, [bookingId, booking?.status, booking?.durationInMinutes, booking?.serviceStartTime, allowLegacyEvent, isCapacity]);
+
+  const autoCompletedRef = React.useRef<string | null>(null);
+
+  useEffect(() => {
+    if (autoCompletedRef.current !== String(bookingId)) {
+      autoCompletedRef.current = null;
+    }
+  }, [bookingId]);
+
+  // Automatically complete the booking once the booked timer elapses
+  useEffect(() => {
+    if (
+      timerData?.timerStatus !== 'COMPLETED' ||
+      !['in_progress', 'otp_verified'].includes(booking?.status || '') ||
+      !bookingId ||
+      autoCompletedRef.current === String(bookingId)
+    ) {
+      return;
+    }
+
+    autoCompletedRef.current = String(bookingId);
+    let cancelled = false;
+
+    const completeExpiredBooking = async () => {
+      try {
+        const refreshed = await fetchBooking(true);
+        if (cancelled) return;
+        const latestStatus = (refreshed as any)?.status || bookingRef.current?.status;
+        if (!['completed', 'cancelled'].includes(latestStatus || '')) {
+          updateBookingItem(String(bookingId), { status: 'completed' });
+        }
+      } catch {
+        if (!cancelled) {
+          updateBookingItem(String(bookingId), { status: 'completed' });
+        }
+      }
+    };
+
+    void completeExpiredBooking();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [timerData?.timerStatus, booking?.status, bookingId, fetchBooking, updateBookingItem]);
 
   // Real-time 1-second countdown tick with timestamp reconciliation
   useEffect(() => {
@@ -848,22 +946,12 @@ export default function BookingOtp() {
                 timerStatus: 'RUNNING',
                 remainingSeconds: totalSecs - elapsedSecs,
               };
-            } else if (elapsedSecs < totalSecs + 600) {
-              return {
-                ...prev,
-                timerStatus: 'EXTRA_TIME_RUNNING',
-                remainingSeconds: 0,
-                extraRemainingSeconds: (totalSecs + 600) - elapsedSecs,
-              };
-            } else {
-              return {
-                ...prev,
-                timerStatus: 'OVERTIME_RUNNING',
-                remainingSeconds: 0,
-                extraRemainingSeconds: 0,
-                overtimeSeconds: elapsedSecs - (totalSecs + 600),
-              };
             }
+            return {
+              ...prev,
+              timerStatus: 'COMPLETED',
+              remainingSeconds: 0,
+            };
           }
         }
 
@@ -871,34 +959,11 @@ export default function BookingOtp() {
         if (prev.timerStatus === 'RUNNING') {
           if (prev.remainingSeconds > 1) {
             return { ...prev, remainingSeconds: prev.remainingSeconds - 1 };
-          } else {
-            return {
-              ...prev,
-              timerStatus: 'EXTRA_TIME_RUNNING',
-              remainingSeconds: 0,
-              extraRemainingSeconds: 600,
-            };
           }
-        }
-
-        if (prev.timerStatus === 'EXTRA_TIME_RUNNING') {
-          if (prev.extraRemainingSeconds > 1) {
-            return { ...prev, extraRemainingSeconds: prev.extraRemainingSeconds - 1 };
-          } else {
-            return {
-              ...prev,
-              timerStatus: 'OVERTIME_RUNNING',
-              remainingSeconds: 0,
-              extraRemainingSeconds: 0,
-              overtimeSeconds: 1,
-            };
-          }
-        }
-
-        if (prev.timerStatus === 'OVERTIME_RUNNING') {
           return {
             ...prev,
-            overtimeSeconds: (prev.overtimeSeconds || 0) + 1,
+            timerStatus: 'COMPLETED',
+            remainingSeconds: 0,
           };
         }
 
@@ -1013,12 +1078,11 @@ export default function BookingOtp() {
 
       // API call (newer mechanism)
       await api.post(`/booking/reject/${reqId}`)
-        .catch(err => console.log("API reject endpoint fell back:", err.message));
+        .catch(() => {});
 
       fetchBooking();
 
-    } catch (err) {
-      console.log("❌ Reject failed", err);
+    } catch {
       Alert.alert("Error", "Failed to reject request properly");
     } finally {
       setPartActionLoading(false);
@@ -1051,8 +1115,6 @@ export default function BookingOtp() {
       );
 
     } catch (err: any) {
-      //console.log("❌ Call failed:", err?.response?.data);
-
       Alert.alert(
         "Call Failed",
         "Unable to connect call. Please try again later."
@@ -1431,7 +1493,7 @@ export default function BookingOtp() {
 
 
           {/* Remaining Balance / Unpaid Payment */}
-          {booking && !loading && isLegacy && !booking.capacityCheckout && !['paid', 'completed'].includes(booking.paymentStatus || '') && paymentAmount > 0 && (
+          {canShowBalancePayment && (
             <AppCard style={styles.balancePaymentCard}>
               <AppText weight="bold" size="h3" style={{ marginBottom: 12 }}>
                 {paymentLabel} Payment
@@ -1457,20 +1519,6 @@ export default function BookingOtp() {
                 </TouchableOpacity>
               </View>
             </AppCard>
-          )}
-
-          {/* 🗺️ LIVE MAP: Active ONLY during provider_started_trip, provider_on_the_way, and provider_arrived */}
-          {['provider_started_trip', 'provider_on_the_way', 'provider_arrived'].includes(booking.status) && (
-            <LiveTrackingMap
-              bookingId={booking._id}
-              status={booking.status}
-              customerCoordinates={booking.customerCoordinates}
-              customerAddress={booking.address}
-              initialProviderCoordinates={booking.providerCoordinates}
-              initialEta={booking.eta}
-              providerName={booking.name || "Technician"}
-              providerPhone={booking.phone}
-            />
           )}
 
           {/* Stage 2: Provider Accepted Confirmation Banner (No Map, No OTP) */}
@@ -1829,12 +1877,12 @@ export default function BookingOtp() {
                 )}
 
                 <View style={styles.divider} />
-                {booking.capacityCheckout ? null : booking.paymentStatus === 'partially_paid' && (booking.remainingAmount ?? 0) > 0 ? (
+                {remainingPaymentAmount > 0 ? (
                   <>
                     <View style={styles.summaryRow}>
                       <AppText style={{ color: "#475569" }}>Total Price</AppText>
                       <AppText style={{ color: "#0F172A" }}>
-                        ₹{(booking.totalPrice ?? 0) + (booking.convenienceFee ?? FEES.CONVENIENCE_FEE)}
+                        ₹{(booking.totalPrice ?? 0) + (booking.capacityCheckout ? 0 : (booking.convenienceFee ?? FEES.CONVENIENCE_FEE))}
                       </AppText>
                     </View>
                     <View style={styles.summaryRow}>
@@ -1842,14 +1890,14 @@ export default function BookingOtp() {
                         {booking.paymentType === 'ADVANCE' ? 'Advance Paid (18%)' : 'Amount Paid'}
                       </AppText>
                       <AppText style={{ color: "#0F172A" }} weight="medium">
-                        -₹{booking.advanceAmount}
+                        -₹{booking.advanceAmount || Math.max(0, (booking.totalPrice ?? 0) - remainingPaymentAmount)}
                       </AppText>
                     </View>
                     <View style={styles.divider} />
                     <View style={styles.summaryRow}>
                       <AppText style={{ color: "#0F172A" }} weight="bold">Remaining Balance</AppText>
                       <AppText style={{ color: "#0F172A" }} weight="bold" size="h3">
-                        ₹{booking.remainingAmount}
+                        ₹{remainingPaymentAmount}
                       </AppText>
                     </View>
                     <View style={[styles.summaryRow, { marginTop: 6, alignItems: "center" }]}>
@@ -1861,7 +1909,7 @@ export default function BookingOtp() {
                       </View>
                     </View>
                   </>
-                ) : (
+                ) : booking.capacityCheckout ? null : (
                   <>
                     <View style={styles.summaryRow}>
                       <AppText style={{ color: "#0F172A" }} weight="bold">Total Price</AppText>
@@ -1994,17 +2042,6 @@ export default function BookingOtp() {
             </AppCard>
           )}
 
-          {/* 📍 GOOGLE MAP VIEW: Booking Location Map - Active ONLY after servicer accepts until OTP is verified */}
-          {['accepted', 'assigned', 'provider_started_trip', 'provider_on_the_way', 'provider_arrived', 'otp'].includes(booking.status) &&
-            (booking.customerCoordinates || booking.address) && (
-              <BookingLocationMap
-                coordinates={booking.customerCoordinates}
-                address={booking.address}
-                serviceName={serviceName}
-                addressTitle="Service Location on Google Maps"
-              />
-            )}
-
           {/* Completed Bottom Review Button */}
           {booking.status === 'completed' && !booking.isReviewed && (
             <TouchableOpacity
@@ -2061,7 +2098,13 @@ export default function BookingOtp() {
                 ₹{paymentAmount}
               </AppText>
               <AppText size="caption" color="textMuted" style={{ marginTop: 2 }}>
-                {booking && booking.paymentStatus === 'partially_paid' ? 'Remaining 82% balance amount' : 'Full payment amount'}
+                {remainingPaymentAmount > 0
+                  ? hasExtraServices
+                    ? 'Remaining balance including extra service(s)'
+                    : booking?.paymentType === 'ADVANCE'
+                      ? 'Remaining 82% balance amount'
+                      : 'Remaining balance amount'
+                  : 'Full payment amount'}
               </AppText>
             </View>
 

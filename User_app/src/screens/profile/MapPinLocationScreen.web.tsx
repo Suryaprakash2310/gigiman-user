@@ -1,4 +1,4 @@
-import { useNavigation, useRoute } from "@react-navigation/native";
+import { useFocusEffect, useNavigation, useRoute } from "@react-navigation/native";
 import axios from "axios";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -90,8 +90,7 @@ export default function MapPinLocationScreen() {
         setInitialRegion(regionData);
         reverseGeocode(location.latitude, location.longitude);
       }
-    } catch (error) {
-      console.log("Location init error:", error);
+    } catch {
       const fallbackLat = 10.805;
       const fallbackLng = 78.6856;
       selectedCoordsRef.current = { latitude: fallbackLat, longitude: fallbackLng };
@@ -131,13 +130,11 @@ export default function MapPinLocationScreen() {
 
       const fallback = await getAddressFromCoords(lat, lng);
       setAddress(fallback);
-    } catch (err) {
-      console.log("Mapbox reverse geocode error, using fallback:", err);
+    } catch {
       try {
         const fallback = await getAddressFromCoords(lat, lng);
         setAddress(fallback);
-      } catch (fallbackErr) {
-        console.log("Fallback geocode error:", fallbackErr);
+      } catch {
         setAddress(`Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
       }
     } finally {
@@ -324,12 +321,16 @@ export default function MapPinLocationScreen() {
         params: returnParams,
         merge: true,
       });
-    } else if (navigation.canGoBack()) {
-      navigation.goBack();
     } else {
       navigation.navigate("AddEditAddress", returnParams);
     }
   };
+
+  useFocusEffect(
+    React.useCallback(() => {
+      isSubmittingRef.current = false;
+    }, [])
+  );
 
   useEffect(() => {
     initLocation();

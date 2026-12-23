@@ -130,7 +130,7 @@ test('schedule renders available starts in IST and uses an empty state for zero 
   const html = renderToStaticMarkup(React.createElement(ScheduleSelector, {
     homeHelper: { date: query.date, slots, state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
   }));
-  assert.doesNotMatch(html, /9:00\s*am/i);
+  assert.match(html, /<button disabled=""><span>9:00\s*am/i);
   assert.match(html, /<button><span>9:30\s*am/i);
   assert.equal(contract.selectedAvailableSlot(slots, start), undefined);
   assert.equal(contract.selectedAvailableSlot(slots), undefined);
@@ -138,12 +138,12 @@ test('schedule renders available starts in IST and uses an empty state for zero 
     isInstant: true, homeHelper: { date: query.date, slots: [slots[0]], state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
   }));
   assert.match(noToday, /Book Now is unavailable today/);
-  assert.doesNotMatch(noToday, /9:00/);
+  assert.match(noToday, /<button disabled=""><span>9:00\s*am/i);
   const noSchedule = renderToStaticMarkup(React.createElement(ScheduleSelector, {
     homeHelper: { date: query.date, slots: [slots[0]], state: 'ready', canCheck: true, select: assert.fail, refresh() {} },
   }));
   assert.match(noSchedule, /No available slots for this day/);
-  assert.doesNotMatch(noSchedule, /9:00/);
+  assert.match(noSchedule, /<button disabled=""><span>9:00\s*am/i);
 });
 
 test('only an authoritative catalog response selects a checkout flow', () => {
@@ -721,4 +721,43 @@ test('checkout renders persisted service times and paise before and after captur
   }
   assert.deepEqual(contract.checkoutTerms(status('READY', { serviceStartsAt: 'invalid', currency: 'USD', expectedAmountPaise: 500 })),
     { start: undefined, end: undefined, amount: undefined });
+});
+
+test('instant availability falls back to the next reserved date when today has no slots', async () => {
+  const runtime = hooks();
+  const requests = [];
+  const today = contract.istDate(0);
+  const tomorrow = contract.istDate(1);
+  const api = {
+    post: async () => ({ data: { success: true, detectedRegion: 'Trichy' } }),
+    get: async (_url, { params }) => {
+      requests.push(params);
+      const slots = params.date === tomorrow
+        ? [{ serviceStartsAt: tomorrow + 'T04:30:00Z', availableCount: 1 }]
+        : [];
+      return {
+        data: {
+          success: true,
+          data: { ...params, durationMinutes: 60, employeeCount: 1, timezone: 'Asia/Kolkata', slots },
+        },
+      };
+    },
+  };
+  const { useHomeHelperAvailability } = loadMocked(feature + 'useAvailability', {
+    react: runtime.react, 'react-native': {}, '@react-navigation/native': {}, '@/src/api/client': { api },
+  });
+  try {
+    runtime.render(() => useHomeHelperAvailability(true, 'pkg-60', '', false, undefined, 'addr-1', 'Trichy', 78, 10));
+    await tick();
+    await tick();
+    const state = runtime.render(() => useHomeHelperAvailability(true, 'pkg-60', '', false, undefined, 'addr-1', 'Trichy', 78, 10));
+    assert.equal(state.state, 'ready');
+    assert.equal(state.date, tomorrow);
+    assert.equal(state.effectiveMode, 'scheduled');
+    assert.equal(state.fallbackFromToday, true);
+    assert.equal(state.slots.length, 1);
+    assert.deepEqual(requests.map(r => [r.date, r.mode]), [[today, 'instant'], [tomorrow, 'scheduled']]);
+  } finally {
+    runtime.dispose();
+  }
 });

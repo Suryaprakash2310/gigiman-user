@@ -23,9 +23,7 @@ export function SocketProvider({ children }: { children: React.ReactNode }) {
       socket.connect();
     }
 
-    const onConnect = () => {
-      //console.log("✅ Socket connected:", socket.id);
-    };
+    const onConnect = () => {};
 
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
     const onDisconnect = (reason: string) => {

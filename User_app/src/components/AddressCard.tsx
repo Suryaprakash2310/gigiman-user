@@ -74,7 +74,8 @@ const AddressCard: React.FC<Props> = ({
 
   return (
     <TouchableOpacity
-      activeOpacity={0.9}
+      activeOpacity={onPress ? 0.9 : 1}
+      disabled={!onPress}
       onPress={onPress}
       style={[styles.card, { backgroundColor: theme.colors.surface }]}
     >
@@ -143,8 +144,10 @@ const AddressCard: React.FC<Props> = ({
       <View style={styles.actionsRow}>
         {onPressSetDefault && !address.isDefault && (
           <TouchableOpacity
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            style={{ paddingVertical: 4, paddingHorizontal: 2 }}
             onPress={(e) => {
-              e.stopPropagation();
+              e?.stopPropagation?.();
               onPressSetDefault();
             }}
           >

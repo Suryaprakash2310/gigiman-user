@@ -33,6 +33,7 @@ interface CategoryCardProps {
   index?: number;
   onAddToCart?: () => void;
   isAdded?: boolean;
+  isNewUserCost?: boolean;
 }
 
 const CategoryCard: React.FC<CategoryCardProps> = ({
@@ -50,6 +51,7 @@ const CategoryCard: React.FC<CategoryCardProps> = ({
   index = 0,
   onAddToCart,
   isAdded = false,
+  isNewUserCost = false,
 }) => {
   const { theme } = useTheme();
   const styles = createStyles(theme);
@@ -163,7 +165,7 @@ const CategoryCard: React.FC<CategoryCardProps> = ({
           {/* Action / Price Row */}
           <View style={styles.actionRow}>
             {currentPrice != null ? (
-              <View style={styles.priceContainer}>
+              <View style={styles.priceColumn}>
                 <View style={styles.priceNumberRow}>
                   <AppText size="body" weight="bold" color="primary">
                     ₹{currentPrice}
@@ -174,15 +176,26 @@ const CategoryCard: React.FC<CategoryCardProps> = ({
                     </AppText>
                   )}
                 </View>
-                {hasDiscount && (
-                  <View style={styles.discountBadge}>
-                    <AppText size="caption" weight="bold" style={styles.discountBadgeText}>
-                      {discountPercent}% OFF
-                    </AppText>
+                {(hasDiscount || isNewUserCost) && (
+                  <View style={styles.badgeRow}>
+                    {hasDiscount && (
+                      <View style={styles.discountBadge}>
+                        <AppText size="caption" weight="bold" style={styles.discountBadgeText}>
+                          {discountPercent}% OFF
+                        </AppText>
+                      </View>
+                    )}
+                    {isNewUserCost && (
+                      <View style={styles.newUserBadge}>
+                        <AppText size="caption" weight="bold" style={styles.newUserBadgeText}>
+                          New User Cost
+                        </AppText>
+                      </View>
+                    )}
                   </View>
                 )}
               </View>
-            ) : <View />}
+            ) : <View style={{ flex: 1 }} />}
 
             {comingSoon ? (
               <View style={styles.comingSoonBtn}>
@@ -235,7 +248,7 @@ const createStyles = (theme: any) =>
   StyleSheet.create({
     headerRow: {
       flexDirection: 'row',
-      alignItems: 'center',
+      alignItems: 'flex-start',
       justifyContent: 'space-between',
       gap: 6,
       marginBottom: 3,
@@ -259,6 +272,7 @@ const createStyles = (theme: any) =>
       paddingVertical: 5,
       borderWidth: 1,
       borderColor: '#FFEDD5',
+      flexShrink: 0,
     },
     card: {
       flexDirection: 'row',
@@ -267,8 +281,8 @@ const createStyles = (theme: any) =>
       borderRadius: 14,
       marginHorizontal: 16,
       marginVertical: 6,
-      paddingVertical: 8,
-      paddingRight: 8,
+      paddingVertical: 10,
+      paddingRight: 12,
       overflow: 'hidden',
       borderWidth: theme.dark ? 1 : 0,
       borderColor: theme.colors.border,
@@ -341,14 +355,22 @@ const createStyles = (theme: any) =>
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      marginTop: 6,
+      marginTop: 8,
+      gap: 8,
     },
 
-    priceContainer: {
+    priceColumn: {
+      flex: 1,
+      flexShrink: 1,
+      marginRight: 4,
+    },
+
+    badgeRow: {
       flexDirection: 'row',
       alignItems: 'center',
-      gap: 6,
       flexWrap: 'wrap',
+      gap: 5,
+      marginTop: 4,
     },
 
     priceNumberRow: {
@@ -377,11 +399,26 @@ const createStyles = (theme: any) =>
       fontSize: 9,
     },
 
+    newUserBadge: {
+      backgroundColor: '#EFF6FF',
+      borderRadius: 4,
+      paddingHorizontal: 5,
+      paddingVertical: 1,
+      borderWidth: 0.5,
+      borderColor: '#BFDBFE',
+    },
+
+    newUserBadgeText: {
+      color: '#1D4ED8',
+      fontSize: 9,
+    },
+
     addToCartBtn: {
       backgroundColor: theme.colors.primary,
       borderRadius: 8,
       paddingHorizontal: 12,
-      paddingVertical: 6,
+      paddingVertical: 7,
+      flexShrink: 0,
     },
 
     addedBtn: {

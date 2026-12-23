@@ -17,14 +17,11 @@ interface ServiceTimerCardProps {
     isTimeBased?: boolean;
     timerStatus?: string;
     remainingSeconds?: number;
-    extraRemainingSeconds?: number;
-    overtimeSeconds?: number;
     totalDurationMinutes?: number;
     startTime?: string | number;
   } | null;
   serviceName?: string;
   isOtpVerified?: boolean;
-  onPressExtra?: () => void;
 }
 
 const DIAL_SIZE = 136;
@@ -84,34 +81,19 @@ export default function ServiceTimerCard({
 
   // Calculate progress ratio (0 to 1)
   const progressRatio = useMemo(() => {
-    if (status === 'RUNNING') {
-      const remaining = timerData?.remainingSeconds ?? totalSecs;
-      const elapsed = Math.max(0, totalSecs - remaining);
-      return Math.min(1, Math.max(0, elapsed / totalSecs));
+    if (status === 'COMPLETED') {
+      return 1;
     }
-    if (status === 'EXTRA_TIME_RUNNING') {
-      const extraRemaining = timerData?.extraRemainingSeconds ?? 600;
-      const elapsedExtra = Math.max(0, 600 - extraRemaining);
-      return Math.min(1, Math.max(0, elapsedExtra / 600));
-    }
-    return 1; // Overtime full dial
-  }, [status, timerData?.remainingSeconds, timerData?.extraRemainingSeconds, totalSecs]);
+    const remaining = timerData?.remainingSeconds ?? totalSecs;
+    const elapsed = Math.max(0, totalSecs - remaining);
+    return Math.min(1, Math.max(0, elapsed / totalSecs));
+  }, [status, timerData?.remainingSeconds, totalSecs]);
 
   const strokeDashoffset = CIRCUMFERENCE * (1 - progressRatio);
 
   // Format digital countdown string
   const formattedDigits = useMemo(() => {
-    let secs = 0;
-    let prefix = '';
-
-    if (status === 'RUNNING') {
-      secs = Math.max(0, timerData?.remainingSeconds ?? totalSecs);
-    } else if (status === 'EXTRA_TIME_RUNNING') {
-      secs = Math.max(0, timerData?.extraRemainingSeconds ?? 600);
-    } else {
-      secs = Math.max(0, timerData?.overtimeSeconds ?? 0);
-      prefix = '+';
-    }
+    const secs = status === 'COMPLETED' ? 0 : Math.max(0, timerData?.remainingSeconds ?? totalSecs);
 
     const mins = Math.floor(secs / 60);
     const remSecs = secs % 60;
@@ -119,23 +101,15 @@ export default function ServiceTimerCard({
     const remMins = mins % 60;
 
     if (hrs > 0) {
-      return `${prefix}${hrs}:${remMins.toString().padStart(2, '0')}:${remSecs.toString().padStart(2, '0')}`;
+      return `${hrs}:${remMins.toString().padStart(2, '0')}:${remSecs.toString().padStart(2, '0')}`;
     }
-    return `${prefix}${remMins.toString().padStart(2, '0')}:${remSecs.toString().padStart(2, '0')}`;
-  }, [status, timerData?.remainingSeconds, timerData?.extraRemainingSeconds, timerData?.overtimeSeconds, totalSecs]);
+    return `${remMins.toString().padStart(2, '0')}:${remSecs.toString().padStart(2, '0')}`;
+  }, [status, timerData?.remainingSeconds, totalSecs]);
 
   // Elapsed time string
   const elapsedTimeStr = useMemo(() => {
-    let elapsedSecs = 0;
-    if (status === 'RUNNING') {
-      const remaining = Math.max(0, timerData?.remainingSeconds ?? totalSecs);
-      elapsedSecs = Math.max(0, totalSecs - remaining);
-    } else if (status === 'EXTRA_TIME_RUNNING') {
-      const extraRem = Math.max(0, timerData?.extraRemainingSeconds ?? 600);
-      elapsedSecs = totalSecs + Math.max(0, 600 - extraRem);
-    } else {
-      elapsedSecs = totalSecs + 600 + Math.max(0, timerData?.overtimeSeconds ?? 0);
-    }
+    const remaining = status === 'COMPLETED' ? 0 : Math.max(0, timerData?.remainingSeconds ?? totalSecs);
+    const elapsedSecs = Math.max(0, totalSecs - remaining);
 
     const mins = Math.floor(elapsedSecs / 60);
     const remSecs = elapsedSecs % 60;
@@ -145,61 +119,42 @@ export default function ServiceTimerCard({
       return `${hrs}h ${remMins}m ${remSecs}s`;
     }
     return `${remMins}m ${remSecs}s`;
-  }, [status, timerData, totalSecs]);
+  }, [status, timerData?.remainingSeconds, totalSecs]);
 
   // Theme styling based on active timer state
   const themeConfig = useMemo(() => {
-    switch (status) {
-      case 'EXTRA_TIME_RUNNING':
-        return {
-          gradient: ['#1C1405', '#2E1E08', '#1A1204'] as const,
-          borderColor: 'rgba(245, 158, 11, 0.45)',
-          glowColor: '#F59E0B',
-          badgeBg: 'rgba(245, 158, 11, 0.18)',
-          badgeBorder: 'rgba(245, 158, 11, 0.4)',
-          badgeText: '#FBBF24',
-          dotColor: '#F59E0B',
-          statusTitle: '10-MIN GRACE PERIOD',
-          strokeColors: ['#F59E0B', '#FBBF24'],
-          dialSubtext: 'BUFFER LEFT',
-          description: 'Initial booking completed. 10-minute grace period active.',
-          iconName: 'hourglass' as const,
-          iconColor: '#F59E0B',
-        };
-      case 'OVERTIME_RUNNING':
-        return {
-          gradient: ['#190C28', '#2D1445', '#160924'] as const,
-          borderColor: 'rgba(168, 85, 247, 0.45)',
-          glowColor: '#A855F7',
-          badgeBg: 'rgba(168, 85, 247, 0.18)',
-          badgeBorder: 'rgba(168, 85, 247, 0.4)',
-          badgeText: '#C084FC',
-          dotColor: '#A855F7',
-          statusTitle: 'EXTENDED OVERTIME',
-          strokeColors: ['#A855F7', '#EC4899'],
-          dialSubtext: 'OVERTIME',
-          description: 'Service is currently ongoing in extended overtime mode.',
-          iconName: 'flash' as const,
-          iconColor: '#C084FC',
-        };
-      case 'RUNNING':
-      default:
-        return {
-          gradient: ['#061E17', '#0A3125', '#051812'] as const,
-          borderColor: 'rgba(16, 185, 129, 0.45)',
-          glowColor: '#10B981',
-          badgeBg: 'rgba(16, 185, 129, 0.18)',
-          badgeBorder: 'rgba(16, 185, 129, 0.4)',
-          badgeText: '#34D399',
-          dotColor: '#10B981',
-          statusTitle: isOtpVerified ? 'OTP VERIFIED • SERVICE ACTIVE' : 'SERVICE IN PROGRESS',
-          strokeColors: ['#10B981', '#06B6D4'],
-          dialSubtext: `${Math.round(progressRatio * 100)}% COMPLETED`,
-          description: 'Technician is actively performing your service.',
-          iconName: 'time' as const,
-          iconColor: '#34D399',
-        };
+    if (status === 'COMPLETED') {
+      return {
+        gradient: ['#061E17', '#0A3125', '#051812'] as const,
+        borderColor: 'rgba(16, 185, 129, 0.45)',
+        glowColor: '#10B981',
+        badgeBg: 'rgba(16, 185, 129, 0.18)',
+        badgeBorder: 'rgba(16, 185, 129, 0.4)',
+        badgeText: '#34D399',
+        dotColor: '#10B981',
+        statusTitle: 'SERVICE COMPLETED',
+        strokeColors: ['#10B981', '#06B6D4'],
+        dialSubtext: '100% COMPLETED',
+        description: 'Booked service time has completed.',
+        iconName: 'checkmark-circle' as const,
+        iconColor: '#34D399',
+      };
     }
+    return {
+      gradient: ['#061E17', '#0A3125', '#051812'] as const,
+      borderColor: 'rgba(16, 185, 129, 0.45)',
+      glowColor: '#10B981',
+      badgeBg: 'rgba(16, 185, 129, 0.18)',
+      badgeBorder: 'rgba(16, 185, 129, 0.4)',
+      badgeText: '#34D399',
+      dotColor: '#10B981',
+      statusTitle: isOtpVerified ? 'OTP VERIFIED • SERVICE ACTIVE' : 'SERVICE IN PROGRESS',
+      strokeColors: ['#10B981', '#06B6D4'],
+      dialSubtext: `${Math.round(progressRatio * 100)}% COMPLETED`,
+      description: 'Technician is actively performing your service.',
+      iconName: 'time' as const,
+      iconColor: '#34D399',
+    };
   }, [status, progressRatio, isOtpVerified]);
 
   return (

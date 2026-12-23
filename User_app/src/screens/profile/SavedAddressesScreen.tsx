@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect, useNavigation, useRoute } from '@react-navigation/native';
 import React, { useCallback, useMemo, useState } from 'react';
-import { FlatList, StyleSheet, TouchableOpacity, View } from 'react-native';
+import { Alert, FlatList, StyleSheet, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 
@@ -12,12 +12,14 @@ import { getCurrentLocation } from "@/src/utils/location";
 import AddressCard, { Address } from '@/src/components/AddressCard';
 import AppHeader from '@/src/components/ui/AppHeader';
 import AppSearchBar from '@/src/components/ui/AppSearchbar';
-import { deleteAddressAPI, getAddressesAPI } from '@/src/api/auth';
+import { deleteAddressAPI, getAddressesAPI, updateAddressAPI } from '@/src/api/auth';
+import { useAuthContext } from '@/src/context/AuthContext';
 
 const STORAGE_KEY = 'gigiman_saved_addresses';
 
 export default function SavedAddressesScreen() {
   const { theme } = useTheme();
+  const { setUser } = useAuthContext();
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
   const styles = createStyles(theme, insets);
@@ -62,8 +64,8 @@ export default function SavedAddressesScreen() {
           setAddresses(cachedList);
         }
       }
-    } catch (cacheErr) {
-      console.log("Failed to load cached addresses", cacheErr);
+    } catch {
+      // Ignore cache read errors
     }
 
     try {
@@ -77,8 +79,7 @@ export default function SavedAddressesScreen() {
       } else {
         setAddresses([]);
       }
-    } catch (err) {
-      console.log("Failed to load addresses from API", err);
+    } catch {
       if (cachedList.length > 0) {
         setAddresses(cachedList);
       }
@@ -91,8 +92,8 @@ export default function SavedAddressesScreen() {
     setAddresses(list);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-    } catch (err) {
-      console.log('Failed to save addresses', err);
+    } catch {
+      // Ignore storage write errors
     }
   };
 
@@ -128,7 +129,7 @@ export default function SavedAddressesScreen() {
   };
 
   const handleAddAddress = () => {
-    navigation.navigate('AddEditAddress', {
+    navigation.navigate('MapPinLocation', {
       selectMode,
       serviceCategoryId: route.params?.serviceCategoryId,
       serviceData: route.params?.serviceData,
@@ -156,17 +157,37 @@ export default function SavedAddressesScreen() {
       const formatted = formatAddresses(res.data.addresses);
       setAddresses(formatted);
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(formatted));
-    } catch (err) {
-      console.log("Delete failed", err);
+    } catch {
+      // Ignore delete error
     }
   };
 
-  const handleSetDefault = (addressId: string) => {
-    const updated = addresses.map(a => ({
+  const handleSetDefault = async (addressId: string) => {
+    const previous = addresses;
+    const updated = addresses.map((a) => ({
       ...a,
-      isDefault: a.id === addressId,
+      isDefault: (a.id || a._id) === addressId,
     }));
-    saveAddresses(updated);
+    await saveAddresses(updated);
+    setUser((prev: any) => (prev ? { ...prev, addresses: updated } : prev));
+
+    if (!addressId || String(addressId).startsWith('local-')) {
+      return;
+    }
+
+    try {
+      const res = await updateAddressAPI(addressId, { isDefault: true });
+      if (Array.isArray(res?.data?.addresses) && res.data.addresses.length > 0) {
+        const formatted = formatAddresses(res.data.addresses);
+        await saveAddresses(formatted);
+        setUser((prev: any) => (prev ? { ...prev, addresses: res.data.addresses } : prev));
+      }
+    } catch (err: any) {
+      await saveAddresses(previous);
+      setUser((prev: any) => (prev ? { ...prev, addresses: previous } : prev));
+      const msg = err?.response?.data?.message || 'Could not update default address. Please try again.';
+      Alert.alert('Error', msg);
+    }
   };
   const handleBack = () => {
     if (selectMode) {
@@ -220,15 +241,18 @@ export default function SavedAddressesScreen() {
     });
   }, [addresses, searchQuery]);
 
-  const renderItem = ({ item }: { item: Address }) => (
-    <AddressCard
-      address={item}
-      onPress={() => handleSelectAddress(item)}
-      onPressEdit={() => handleEditAddress(item)}
-      onPressDelete={() => item.id && handleDeleteAddress(item.id)}
-      onPressSetDefault={() => item.id && handleSetDefault(item.id)}
-    />
-  );
+  const renderItem = ({ item }: { item: Address }) => {
+    const targetId = item.id || item._id;
+    return (
+      <AddressCard
+        address={item}
+        onPress={selectMode ? () => handleSelectAddress(item) : undefined}
+        onPressEdit={() => handleEditAddress(item)}
+        onPressDelete={() => targetId && handleDeleteAddress(targetId)}
+        onPressSetDefault={() => targetId && handleSetDefault(targetId)}
+      />
+    );
+  };
 
   return (
     <View style={styles.container}>

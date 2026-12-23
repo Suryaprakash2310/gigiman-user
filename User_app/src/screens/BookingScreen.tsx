@@ -134,8 +134,22 @@ export default function BookingScreen() {
     }
   }, [activeTab, fetchPlans]);
 
+  const isBookingPaid = (b: BookingItem): boolean => {
+    const paidStatuses = ["paid", "completed", "partially_paid", "refunded"];
+    if (paidStatuses.includes(String(b.paymentStatus || "").toLowerCase())) {
+      return true;
+    }
+    if (b.capacityCheckout) {
+      return ["CONFIRMED", "CAPTURED_UNALLOCATED"].includes(
+        String(b.capacityCheckout.paymentState || "").toUpperCase()
+      );
+    }
+    return false;
+  };
+
   // Get data for current tab
   const recoveredHistory = bookings.filter(booking => booking.capacityCheckout &&
+    isBookingPaid(booking) &&
     ['cancelled', 'completed'].includes(booking.status));
   const recoveredHistoryIds = new Set(recoveredHistory.map(item => item._id));
   const history = [...recoveredHistory, ...historyBookings.filter(item => !recoveredHistoryIds.has(item._id))];
@@ -143,15 +157,15 @@ export default function BookingScreen() {
   const getTabData = (): any[] => {
     let rawData: any[] = [];
     if (activeTab === "history") {
-      rawData = history;
+      rawData = history.filter(isBookingPaid);
     } else if (activeTab === "recurring") {
       rawData = plans.filter(p => p.status !== "cancelled");
     } else if (activeTab === "manualAssignment") {
-      rawData = manualBookings || [];
+      rawData = (manualBookings || []).filter(isBookingPaid);
     } else {
       const sourceData = activeTab === "ongoing" ? ongoing : upcoming;
       rawData = sourceData.filter(
-        b => b.status !== "completed" && b.status !== "cancelled"
+        b => b.status !== "completed" && b.status !== "cancelled" && isBookingPaid(b)
       );
     }
 
@@ -481,6 +495,13 @@ export default function BookingScreen() {
               <BookingListCard
                 booking={item}
                 onPress={() => handleCardPress(item)}
+                onPayRemainingPress={() =>
+                  navigation.navigate("BookingDetails", {
+                    bookingId: String(item._id),
+                    activeTab,
+                    openPayment: true,
+                  })
+                }
                 onReviewPress={() =>
                   navigation.navigate("Review", { bookingId: String(item._id) })
                 }

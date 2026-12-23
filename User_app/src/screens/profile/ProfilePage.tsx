@@ -184,7 +184,7 @@ const createStyles = (theme: any, insets: any) =>
       elevation: 2,
     },
     deleteBlock: {
-      backgroundColor: '#FFFFFF',
+      backgroundColor: theme.colors.surface,
       borderRadius: theme.radius.lg,
       borderWidth: 0,
       elevation: 4,

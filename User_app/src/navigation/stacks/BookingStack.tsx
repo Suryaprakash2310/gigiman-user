@@ -12,7 +12,7 @@ import MapPinLocationScreen from "@/src/screens/profile/MapPinLocationScreen";
 export type BookingParamList = {
   BookingsMain: { activeTab?: string; checkoutBookingId?: string };
   Searching: { bookingId: string };
-  BookingDetails: { bookingId: string; activeTab?: string };
+  BookingDetails: { bookingId: string; activeTab?: string; openPayment?: boolean };
   Review: { bookingId: string };
   SavedAddressesScreen: any;
   SavedAddresses: any;

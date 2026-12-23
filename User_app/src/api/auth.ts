@@ -4,10 +4,16 @@ export const completeProfileAPI = (data: {
   fullName: string;
   latitude?: number;
   longitude?: number;
+  address?: string;
   avatar?: string;
   referralCode?: string;
+  whatsappConsent?: boolean;
 }) => {
   return api.post('/user/register', data);
+};
+
+export const updateWhatsappConsentAPI = (whatsappConsent: boolean) => {
+  return api.put('/user/whatsapp-consent', { whatsappConsent });
 };
 
 export const sendOtpApi = (phoneNo: string) => {

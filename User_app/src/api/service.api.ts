@@ -57,11 +57,13 @@ export interface ShowSubServiceResponse {
   }>;
   serviceNames?: string[];
   categoriesservices?: CategoryService[];
+  userBookingCount?: number;
 }
 
 export interface SubServiceResponse { 
     serviceNames: string[]; 
     categoriesservices: { _id: string; parentServiceName: string; serviceCategoryName: string; servicecategroyImage?: string; description?: string; price?: number; originalPrice?: number; offerPrice?: number; durationInMinutes?: number; employeeCount?: number; }[]; 
+    userBookingCount?: number;
 }
 
 export const ServiceAPI = {

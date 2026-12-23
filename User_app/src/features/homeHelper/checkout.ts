@@ -103,7 +103,7 @@ export async function reserveCheckout(
     attempt = { ...attempt, bookingId: await transport.reserve(attempt, retry) };
   } catch (error) {
     if (!v2CheckoutDisabled(error) &&
-      (staleSlotResponse(error) || (!retry && (error instanceof CartSelectionChanged || checkoutInputError(error))))) {
+      (staleSlotResponse(error) || checkoutInputError(error) || (!retry && error instanceof CartSelectionChanged))) {
       await transport.clear();
     }
     throw error;
