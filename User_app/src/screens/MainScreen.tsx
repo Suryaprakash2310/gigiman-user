@@ -10,7 +10,6 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  TouchableOpacity,
   View,
   useWindowDimensions,
 } from "react-native";
@@ -35,9 +34,7 @@ import {
 } from "@/src/utils/serviceStatus";
 import type { BottomTabNavigationProp } from "@react-navigation/bottom-tabs";
 import { useFocusEffect, useNavigation } from "@react-navigation/native";
-import * as Clipboard from "expo-clipboard";
-import { AvailableCoupon, CouponAPI } from "../api/coupon.api";
-import { getBanners, getPopularServices } from "../api/dashboard.api";
+import { getPopularServices } from "../api/dashboard.api";
 import { AppTabsParamList } from "../navigation/AppStack";
 
 /* ══════════════════════════════════════════════════════════════════════
@@ -89,10 +86,6 @@ export default function HomeScreen() {
 
   const [popularServices, setPopularServices] = useState<any[]>([]);
   const [loadingPopular, setLoadingPopular] = useState(true);
-  const [banners, setBanners] = useState<any[]>([]);
-  const [loadingBanners, setLoadingBanners] = useState(true);
-  const [coupons, setCoupons] = useState<AvailableCoupon[]>([]);
-  const [loadingCoupons, setLoadingCoupons] = useState(true);
   const [apiRegionRestricted, setApiRegionRestricted] = useState(false);
   const [activeRegion, setActiveRegion] = useState("");
 
@@ -130,19 +123,11 @@ export default function HomeScreen() {
   useEffect(() => {
     (async () => {
       try {
-        const [pop, ban, coup] = await Promise.all([
-          getPopularServices().catch(() => []),
-          getBanners().catch(() => []),
-          CouponAPI.getAvailableCoupons().catch(() => ({ success: false, coupons: [] })),
-        ]);
+        const pop = await getPopularServices().catch(() => []);
         setPopularServices(pop);
-        setBanners(ban);
-        setCoupons(coup?.coupons || []);
       } catch { }
       finally {
         setLoadingPopular(false);
-        setLoadingBanners(false);
-        setLoadingCoupons(false);
       }
     })();
   }, []);
@@ -172,12 +157,7 @@ export default function HomeScreen() {
           />
         </View>
 
-        {/* ③ OFFERS — on lavender, if banners exist */}
-        <View style={{ backgroundColor: C.catBg }}>
-          <OffersSection banners={banners} coupons={coupons} loading={loadingBanners || loadingCoupons} />
-        </View>
-
-        {/* ④ POPULAR — Midnight, curved top sitting on lavender */}
+        {/* ③ POPULAR — Midnight, curved top sitting on lavender */}
         <View style={{ backgroundColor: C.catBg }}>
           <PopularSection
             navigation={navigation}
@@ -822,219 +802,7 @@ const styles = StyleSheet.create({
 });
 
 /* ══════════════════════════════════════════════════════════════════════
-   ③ OFFERS SECTION
-   Visual: Edge-to-edge banners on lavender. Animated dot indicators.
-   ══════════════════════════════════════════════════════════════════════ */
-function OffersSection({ banners, coupons = [], loading }: { banners: any[]; coupons?: AvailableCoupon[]; loading: boolean }) {
-  const { width } = useWindowDimensions();
-  const [idx, setIdx] = useState(0);
-  const [copiedCode, setCopiedCode] = useState<string | null>(null);
-  const OFFER_W = width - 48;
-
-  const hasBanners = banners && banners.length > 0;
-  const hasCoupons = coupons && coupons.length > 0;
-
-  if (loading || (!hasBanners && !hasCoupons)) return null;
-
-  const handleCopy = async (code: string) => {
-    try {
-      await Clipboard.setStringAsync(code);
-      setCopiedCode(code);
-      Alert.alert(
-        "Coupon Copied!",
-        `Code '${code}' copied to clipboard. Apply it at checkout to get your discount.`,
-        [{ text: "OK", onPress: () => setCopiedCode(null) }]
-      );
-      setTimeout(() => setCopiedCode(null), 3000);
-    } catch {
-      Alert.alert("Code", code);
-    }
-  };
-
-  return (
-    <View style={{ paddingBottom: 8 }}>
-      <View style={{ paddingHorizontal: 24, marginBottom: 12, marginTop: 8, flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-        <AppText weight="bold" style={{ color: "#1a1a2e", fontSize: 20 }}>
-          🎁 Exclusive Offers & Promos
-        </AppText>
-        {hasCoupons && (
-          <View style={{ backgroundColor: "#EDE9FE", paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12 }}>
-            <AppText size="caption" weight="bold" style={{ color: "#6D28D9" }}>
-              {coupons.length} Active {coupons.length === 1 ? "Coupon" : "Coupons"}
-            </AppText>
-          </View>
-        )}
-      </View>
-
-      {/* Available Coupon Promos Strip */}
-      {hasCoupons && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingLeft: 24, paddingRight: 16, gap: 12, paddingBottom: 10 }}
-        >
-          {coupons.map((c) => {
-            const isPercentage = c.discountType === "PERCENTAGE";
-            const discountLabel = isPercentage
-              ? `${c.discountValue}% OFF${c.maxDiscount && c.maxDiscount > 1 ? ` (Up to ₹${c.maxDiscount})` : ""}`
-              : `FLAT ₹${c.discountValue} OFF`;
-
-            return (
-              <LinearGradient
-                key={c._id || c.code}
-                colors={["#1E1B4B", "#312E81"]}
-                start={{ x: 0, y: 0 }}
-                end={{ x: 1, y: 1 }}
-                style={[offS.couponCard, { width: Math.min(width - 64, 300) }]}
-              >
-                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                  <View style={offS.couponTag}>
-                    <Ionicons name="pricetag" size={12} color="#A78BFA" />
-                    <AppText size="caption" weight="bold" style={{ color: "#E0E7FF", marginLeft: 4 }}>
-                      SPECIAL OFFER
-                    </AppText>
-                  </View>
-                  <TouchableOpacity
-                    onPress={() => handleCopy(c.code)}
-                    style={offS.copyButton}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons
-                      name={copiedCode === c.code ? "checkmark" : "copy-outline"}
-                      size={14}
-                      color="#fff"
-                    />
-                    <AppText weight="bold" size="caption" style={{ color: "#fff", marginLeft: 4 }}>
-                      {copiedCode === c.code ? "COPIED" : "COPY"}
-                    </AppText>
-                  </TouchableOpacity>
-                </View>
-
-                <View style={{ marginVertical: 8 }}>
-                  <AppText weight="bold" style={{ color: "#FCD34D", fontSize: 22, letterSpacing: 0.5 }}>
-                    {discountLabel}
-                  </AppText>
-                  <View style={{ flexDirection: "row", alignItems: "center", marginTop: 4 }}>
-                    <View style={offS.dashedCodeBox}>
-                      <AppText weight="bold" style={{ color: "#fff", fontSize: 13, letterSpacing: 1 }}>
-                        {c.code}
-                      </AppText>
-                    </View>
-                    {c.minOrderValue && c.minOrderValue > 0 ? (
-                      <AppText size="caption" style={{ color: "#C7D2FE", marginLeft: 8 }}>
-                        On orders above ₹{c.minOrderValue}
-                      </AppText>
-                    ) : (
-                      <AppText size="caption" style={{ color: "#C7D2FE", marginLeft: 8 }}>
-                        No minimum spend
-                      </AppText>
-                    )}
-                  </View>
-                </View>
-
-                {c.description ? (
-                  <AppText size="caption" style={{ color: "#E0E7FF", opacity: 0.8 }} numberOfLines={1}>
-                    {c.description}
-                  </AppText>
-                ) : null}
-
-                {c.validUntil && (
-                  <AppText size="caption" style={{ color: "#A5B4FC", fontSize: 11, marginTop: 4 }}>
-                    Valid till {new Date(c.validUntil).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}
-                  </AppText>
-                )}
-              </LinearGradient>
-            );
-          })}
-        </ScrollView>
-      )}
-
-      {/* Image Banners Carousel */}
-      {hasBanners && (
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingLeft: 24, paddingRight: 8, gap: 16 }}
-          snapToInterval={OFFER_W + 16}
-          decelerationRate="fast"
-          onScroll={e => setIdx(Math.round(e.nativeEvent.contentOffset.x / (OFFER_W + 16)))}
-          scrollEventThrottle={16}
-        >
-          {banners.map((o: any, i: number) => (
-            <View key={i} style={[offS.card, { width: OFFER_W }]}>
-              <Image source={{ uri: o.img }} style={{ width: "100%", height: 180 }} resizeMode="cover" />
-            </View>
-          ))}
-        </ScrollView>
-      )}
-
-      {/* Dot indicators */}
-      {banners.length > 1 && (
-        <View style={{ flexDirection: "row", justifyContent: "center", gap: 6, marginTop: 14 }}>
-          {banners.map((_: any, i: number) => (
-            <View
-              key={i}
-              style={{
-                height: 5, borderRadius: 3,
-                width: i === idx ? 22 : 6,
-                backgroundColor: i === idx ? C.catAccent : "#c4b5fd",
-              }}
-            />
-          ))}
-        </View>
-      )}
-    </View>
-  );
-}
-
-const offS = StyleSheet.create({
-  couponCard: {
-    borderRadius: 16,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: "rgba(167, 139, 250, 0.3)",
-    ...Platform.select({
-      ios: { shadowColor: "#312E81", shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.25, shadowRadius: 8 },
-      android: { elevation: 4 },
-    }),
-  },
-  couponTag: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "rgba(255, 255, 255, 0.1)",
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 8,
-  },
-  copyButton: {
-    flexDirection: "row",
-    alignItems: "center",
-    backgroundColor: "rgba(99, 102, 241, 0.6)",
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 8,
-  },
-  dashedCodeBox: {
-    borderWidth: 1,
-    borderStyle: "dashed",
-    borderColor: "#FCD34D",
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 6,
-    backgroundColor: "rgba(252, 211, 77, 0.1)",
-  },
-  card: {
-    borderRadius: 20, overflow: "hidden",
-    height: "100%",
-    ...Platform.select({
-      ios: { shadowColor: "#000", shadowOffset: { width: 0, height: 6 }, shadowOpacity: 0.1, shadowRadius: 14 },
-      android: { elevation: 4 },
-    }),
-  },
-});
-
-/* ══════════════════════════════════════════════════════════════════════
-   ④ POPULAR SECTION — Cinema Dark Mode
+   ③ POPULAR SECTION — Cinema Dark Mode
    Visual: Midnight navy bg, curved top on lavender.
    Cards = full-photo with gradient overlay text. NO white frames.
    ══════════════════════════════════════════════════════════════════════ */
