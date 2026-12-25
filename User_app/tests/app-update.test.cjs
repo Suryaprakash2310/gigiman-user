@@ -44,7 +44,7 @@ test('release requires public HTTPS API and socket endpoints and a public Mapbox
 
 test('reports every missing release variable and supports emulator and LAN development', () => {
   assert.throws(() => resolveEnvironment({}, false), /EXPO_PUBLIC_API_BASE_URL.*EXPO_PUBLIC_SOCKET_URL.*EXPO_PUBLIC_MAPBOX_TOKEN/);
-  assert.match(resolveEnvironment({}, true).api, /^http:\/\/10\./);
+  assert.equal(resolveEnvironment({}, true).api, 'http://127.0.0.1:5000/api');
   assert.deepEqual(resolveEnvironment({ api: 'http://10.0.2.2:5000/api' }, true),
     { api: 'http://10.0.2.2:5000/api', socket: 'http://10.0.2.2:5000', mapbox: '' });
   assert.equal(resolveEnvironment({ api: 'http://192.168.1.11:5000/api', socket: 'http://192.168.1.11:4000' }, true)

@@ -42,6 +42,7 @@ import { useTheme } from '@/src/theme/useTheme';
 import { BOOKING_TYPE } from '@/src/utils/enums/BookingType';
 import { FEES } from '@/src/utils/enums/Fees';
 import { getAddressFromCoords, getCurrentLocation } from '@/src/utils/location';
+import { countUserBookings, extractNewUserOfferConfig, NewUserOfferConfig, resolveNewUserPricing } from '@/src/utils/newUserPricing';
 
 import BookingModeSelector from '@/src/components/booking/BookingModeSelector';
 import QuantitySelector from '@/src/components/booking/QuantitySelector';
@@ -92,6 +93,12 @@ interface ServiceCategory {
   bookingFlow?: 'legacy' | 'home_helper_v2';
   parentServiceName?: string;
   status?: string;
+  newUserOffer?: NewUserOfferConfig;
+  newUserPricing?: NewUserOfferConfig;
+  newUserBookingLimit?: number;
+  newUserPrice?: number;
+  newUserDiscountPercent?: number;
+  newUserDiscountAmount?: number;
 }
 
 const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
@@ -137,6 +144,12 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         domainService: serviceData.domainService,
         parentServiceName: serviceData.parentServiceName || serviceData.domainServiceName,
         status: serviceData.status,
+        newUserOffer: serviceData.newUserOffer,
+        newUserPricing: serviceData.newUserPricing,
+        newUserBookingLimit: serviceData.newUserBookingLimit,
+        newUserPrice: serviceData.newUserPrice,
+        newUserDiscountPercent: serviceData.newUserDiscountPercent,
+        newUserDiscountAmount: serviceData.newUserDiscountAmount,
       };
     }
     return null;
@@ -156,12 +169,46 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const [showAddressModal, setShowAddressModal] = useState(false);
   const [addressSearchQuery, setAddressSearchQuery] = useState("");
   const [locatingAddress, setLocatingAddress] = useState(false);
+  const [addressRegionRestricted, setAddressRegionRestricted] = useState(false);
+  const [newUserOfferConfig, setNewUserOfferConfig] = useState<NewUserOfferConfig | null>(null);
+  const [backendUserBookingCount, setBackendUserBookingCount] = useState<number | null>(null);
 
-  const isRegionAllowed = 
-    user?.isRegionAllowed !== false && 
-    user?.regionAllowed !== false && 
-    selectedAddress?.isRegionAllowed !== false && 
-    selectedAddress?.regionAllowed !== false;
+  useEffect(() => {
+    let active = true;
+    if (!selectedAddress) {
+      setAddressRegionRestricted(false);
+      return;
+    }
+    const addrRegion = selectedAddress.city || selectedAddress.region || selectedAddress.area || '';
+    const addrPincode = selectedAddress.pincode || selectedAddress.postalCode || '';
+    const addrLat = selectedAddress.latitude ?? selectedAddress.location?.coordinates?.[1];
+    const addrLng = selectedAddress.longitude ?? selectedAddress.location?.coordinates?.[0];
+
+    if (!addrRegion && !addrPincode && (addrLat == null || addrLng == null)) {
+      setAddressRegionRestricted(false);
+      return;
+    }
+
+    ServiceAPI.getServicesAPI(addrRegion, addrPincode, addrLat, addrLng)
+      .then((res) => {
+        if (!active) return;
+        const restricted = res?.isRegionRestricted !== undefined
+          ? Boolean(res.isRegionRestricted)
+          : (res?.isBookingAllowed === false);
+        setAddressRegionRestricted(restricted);
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [selectedAddress]);
+
+  const isRegionAllowed =
+    !addressRegionRestricted &&
+    selectedAddress?.isRegionAllowed !== false &&
+    selectedAddress?.regionAllowed !== false &&
+    (selectedAddress ? true : (user?.isRegionAllowed !== false && user?.regionAllowed !== false));
 
   //referal code
   const [referralCode, setReferralCode] = useState("");
@@ -183,6 +230,51 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
   const [paymentHtml, setPaymentHtml] = useState<string | null>(null);
   const [showWebViewModal, setShowWebViewModal] = useState(false);
   const [showPaymentSummarySheet, setShowPaymentSummarySheet] = useState(false);
+
+  const userBookingCount = useMemo(
+    () =>
+      countUserBookings(
+        bookings,
+        backendUserBookingCount ?? (user as any)?.bookingCount ?? (user as any)?.totalBookings
+      ),
+    [bookings, backendUserBookingCount, user]
+  );
+
+  const effectiveNewUserConfig = useMemo<NewUserOfferConfig | null>(
+    () => extractNewUserOfferConfig(category, newUserOfferConfig),
+    [newUserOfferConfig, category]
+  );
+
+  const newUserPricing = useMemo(
+    () =>
+      resolveNewUserPricing(
+        category?.price || 0,
+        quantity,
+        userBookingCount,
+        effectiveNewUserConfig
+      ),
+    [category?.price, quantity, userBookingCount, effectiveNewUserConfig]
+  );
+
+  const effectiveSingleTotalPrice = newUserPricing.isEligible
+    ? newUserPricing.totalPrice
+    : (category?.price || 0) * quantity;
+
+  const paymentModalTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (paymentModalTimer.current) clearTimeout(paymentModalTimer.current);
+  }, []);
+
+  const presentRazorpayModal = useCallback((html: string) => {
+    setPaymentHtml(html);
+    setShowPaymentSummarySheet(false);
+    if (paymentModalTimer.current) clearTimeout(paymentModalTimer.current);
+    paymentModalTimer.current = setTimeout(() => {
+      if (isActive.current) {
+        setShowWebViewModal(true);
+      }
+    }, Platform.OS === 'ios' ? 350 : 50);
+  }, []);
 
   const screenActive = useActiveBookingScreen();
   const [v2Day, setV2Day] = useState<string>();
@@ -298,6 +390,19 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     }
   }, [serviceCategoryId, serviceData?._id, isCartCheckout, filteredCartItems, filteredCartTotalPrice, domainServiceId]);
 
+  const pickDefaultAddress = (list: any[]) => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const defaultAddress = list.find((a: any) => a.isDefault) || list[0];
+    if (
+      defaultAddress &&
+      (defaultAddress.line1 || defaultAddress.address) &&
+      defaultAddress.line1 !== "Current Location"
+    ) {
+      return defaultAddress;
+    }
+    return null;
+  };
+
   const loadSavedAddressesList = async () => {
     try {
       const raw = await AsyncStorage.getItem('gigiman_saved_addresses');
@@ -309,11 +414,26 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       }
       const res = await getAddressesAPI().catch(() => null);
       if (res?.data?.addresses && Array.isArray(res.data.addresses) && res.data.addresses.length > 0) {
-        setSavedAddresses(res.data.addresses);
-        await AsyncStorage.setItem('gigiman_saved_addresses', JSON.stringify(res.data.addresses));
+        const formattedAddresses = res.data.addresses.map((a: any) => ({
+          ...a,
+          id: a._id || a.id,
+          _id: a._id || a.id,
+          line1: a.address || a.line1 || '',
+          address: a.address || a.line1 || '',
+          latitude: a.location?.coordinates?.[1] ?? a.latitude,
+          longitude: a.location?.coordinates?.[0] ?? a.longitude,
+        }));
+        setSavedAddresses(formattedAddresses);
+        await AsyncStorage.setItem('gigiman_saved_addresses', JSON.stringify(formattedAddresses));
+        if (!route?.params?.selectedAddress) {
+          const defaultAddress = pickDefaultAddress(formattedAddresses);
+          if (defaultAddress) {
+            setSelectedAddress((prev: any) => prev || defaultAddress);
+          }
+        }
       }
-    } catch (e) {
-      console.log('Error loading saved addresses:', e);
+    } catch {
+      // Ignore storage/network errors when loading saved addresses
     }
   };
 
@@ -340,35 +460,14 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         const list = JSON.parse(raw);
         if (Array.isArray(list) && list.length > 0) {
           setSavedAddresses(list);
-          const defaultAddress = list.find((a: any) => a.isDefault) || list[0];
-          if (defaultAddress && (defaultAddress.line1 || defaultAddress.address) && defaultAddress.line1 !== "Current Location") {
-            setSelectedAddress(defaultAddress);
-            return;
+          const defaultAddress = pickDefaultAddress(list);
+          if (defaultAddress) {
+            setSelectedAddress((prev: any) => prev || defaultAddress);
           }
         }
       }
-      // If no saved addresses, automatically resolve device GPS location
-      try {
-        setLocatingAddress(true);
-        const location = await getCurrentLocation();
-        const resolvedAddress = await getAddressFromCoords(location.latitude, location.longitude);
-        setSelectedAddress((prev: any) => {
-          if (prev && prev.flatNo) return prev;
-          return {
-            line1: resolvedAddress,
-            address: resolvedAddress,
-            area: resolvedAddress,
-            latitude: location.latitude,
-            longitude: location.longitude,
-          };
-        });
-      } catch (e) {
-        console.log('Silent location detect failed', e);
-      } finally {
-        setLocatingAddress(false);
-      }
-    } catch (err) {
-      console.log('Failed loading address', err);
+    } catch {
+      // Failed loading address
     }
   };
 
@@ -406,7 +505,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
   const handleOpenAddAddress = () => {
     setShowAddressModal(false);
-    navigation.navigate("AddEditAddress", {
+    navigation.navigate("MapPinLocation", {
       selectMode: true,
       serviceCategoryId: serviceCategoryId || category?._id,
       serviceData: category || serviceData,
@@ -447,6 +546,14 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       if (!flow || !res?.serviceCategory) throw new Error('Booking route unavailable');
       if (res?.serviceCategory) {
         setCategory({ ...res.serviceCategory, parentServiceName: res.serviceName, domainService: res.domainServiceId, bookingFlow: flow });
+      }
+      const offerCfg: NewUserOfferConfig | null = extractNewUserOfferConfig(
+        res?.serviceCategory,
+        extractNewUserOfferConfig(res)
+      );
+      setNewUserOfferConfig(offerCfg);
+      if (typeof res?.userBookingCount === 'number') {
+        setBackendUserBookingCount(res.userBookingCount);
       }
     } catch (err) {
       setCategoryRouteError(availabilityError(err));
@@ -491,7 +598,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       Alert.alert("Service Error", "Service details not found");
       return;
     }
-    const price = category.price * quantity;
+    const price = effectiveSingleTotalPrice;
     const discount = price * 0.05;
 
     setReferralDiscount(discount);
@@ -512,7 +619,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       setCouponError('');
       setCouponSuccess('');
 
-      const cartTotal = category.price * quantity;
+      const cartTotal = effectiveSingleTotalPrice;
       const res = await CouponAPI.validateCoupon(couponCode, cartTotal);
 
       if (res.success) {
@@ -576,7 +683,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       if (!result || !isActive.current) return;
       const { order } = result;
       v2Gateway.current = { owner: user._id, orderId: order.orderId, open: true, received: false };
-      setPaymentHtml(injectRazorpayData({
+      const html = injectRazorpayData({
         htmlTemplate: razorpayHTML,
         keyId: order.keyId,
         orderId: order.orderId,
@@ -585,9 +692,11 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         serviceName: 'Home Helper',
         serverTotalOnly: true,
         paymentType: 'FULL',
-      }));
-      setShowPaymentSummarySheet(false);
-      setShowWebViewModal(true);
+        prefillName: user?.fullName,
+        prefillEmail: user?.email,
+        prefillContact: user?.phone,
+      });
+      presentRazorpayModal(html);
     } finally {
       v2Opening.current = false;
     }
@@ -700,7 +809,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
       if (successRes.data?.success) {
         // 2. Perform booking success local state updates
-        const bookingPrice = isCartCheckout ? filteredCartTotalPrice : ((category?.price || 0) * quantity);
+        const bookingPrice = isCartCheckout ? filteredCartTotalPrice : effectiveSingleTotalPrice;
         const finalPriceWithoutFee = bookingPrice - discountAmount;
         const finalPrice = finalPriceWithoutFee + convenienceFee;
         const isScheduled = bookingMode === 'schedule';
@@ -731,7 +840,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           if (domainServiceId) {
             await Promise.all(
               filteredCartItems.map(item => removeFromCart(item.serviceCategoryId, true))
-            ).catch(err => console.log('Error removing items from cart:', err));
+            ).catch(() => {});
           } else {
             clearCart();
           }
@@ -776,11 +885,11 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       return;
     }
     if (blockNewBooking()) return;
-    const isRegionAllowedLocal = 
-      user?.isRegionAllowed !== false && 
-      user?.regionAllowed !== false && 
-      selectedAddress?.isRegionAllowed !== false && 
-      selectedAddress?.regionAllowed !== false;
+    const isRegionAllowedLocal =
+      !addressRegionRestricted &&
+      selectedAddress?.isRegionAllowed !== false &&
+      selectedAddress?.regionAllowed !== false &&
+      (selectedAddress ? true : (user?.isRegionAllowed !== false && user?.regionAllowed !== false));
 
     if (!isRegionAllowedLocal) {
       Alert.alert('Booking Unavailable', 'This service is not available in your region.');
@@ -861,7 +970,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     }
 
       if (isV2) {
-        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const mode = availability.effectiveMode;
         const date = availability.date;
         if (!packageId || !selectedStart || availability.state !== 'ready' ||
           (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6))) {
@@ -908,7 +1017,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       const addressText = addressParts.length > 0 ? addressParts.join(", ") : (selectedAddress.line1 || selectedAddress.address);
 
       if (isV2) {
-        const mode = bookingMode === 'schedule' ? 'scheduled' : 'instant';
+        const mode = availability.effectiveMode;
         const date = availability.date;
         if (!packageId || !selectedStart || availability.state !== 'ready' ||
           (istDate(0, Date.parse(selectedStart)) !== date || (mode === 'instant' ? date !== istDate() : date < istDate(1) || date > istDate(6)))) {
@@ -1008,7 +1117,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         throw new Error("Booking ID not returned from server");
       }
 
-      const bookingPrice = isCartCheckout ? filteredCartTotalPrice : (category.price * quantity);
+      const bookingPrice = isCartCheckout ? filteredCartTotalPrice : effectiveSingleTotalPrice;
 
       v2Gateway.current = null;
       setCurrentBookingId(bookingId);
@@ -1016,7 +1125,10 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
       // Directly create Razorpay order and open checkout
       setPaying(true);
       const orderRes = await apiClient.post(`/booking/createorder/${bookingId}`, { paymentType, convenienceFee });
-      const { keyId, orderId, amount } = orderRes.data;
+      const { keyId, orderId, amount } = orderRes.data || {};
+      if (!keyId || !orderId || !(Number(amount) > 0)) {
+        throw new Error("Invalid Razorpay order returned from server");
+      }
 
       const html = injectRazorpayData({
         htmlTemplate: razorpayHTML,
@@ -1034,9 +1146,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         prefillContact: user?.phone,
       });
 
-      setPaymentHtml(html);
-      setShowPaymentSummarySheet(false);
-      setShowWebViewModal(true);
+      presentRazorpayModal(html);
     } catch (err: any) {
       console.error('Booking error:', err);
       let errorMsg = 'Please try again';
@@ -1203,7 +1313,7 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
     ? { uri: category.servicecategoryImage }
     : require('../../assets/images/SampleService.png');
 
-  const totalPrice = isCartCheckout ? filteredCartTotalPrice : (category.price * quantity);
+  const totalPrice = isCartCheckout ? filteredCartTotalPrice : effectiveSingleTotalPrice;
   const totalOriginalPrice = isCartCheckout
     ? filteredCartItems.reduce((sum, item) => {
         const itemOrig = (item.originalPrice != null && Number(item.originalPrice) > Number(item.price))
@@ -1258,6 +1368,34 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
           </Animated.View>
         )}
 
+        {/* {!isRegionAllowed && !isComingSoon(category?.status) && (
+          <Animated.View
+            entering={FadeInDown.duration(400)}
+            style={{
+              backgroundColor: '#FFF7ED',
+              borderColor: '#FFEDD5',
+              borderWidth: 1,
+              borderRadius: 12,
+              padding: 12,
+              marginHorizontal: 16,
+              marginBottom: 12,
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 12,
+            }}
+          >
+            <Ionicons name="location-outline" size={24} color="#EA580C" />
+            <View style={{ flex: 1 }}>
+              <AppText weight="bold" style={{ color: '#EA580C' }}>
+                We Will Be Coming Soon!
+              </AppText>
+              <AppText size="small" style={{ color: '#C2410C', marginTop: 2 }}>
+                Services are not yet available in your selected region. You can view the service details below.
+              </AppText>
+            </View>
+          </Animated.View>
+        )} */}
+
         {isCartCheckout ? (
           /* Cart Order Summary Card (Screen 6) */
           <Animated.View entering={FadeInDown.duration(400)} style={styles.summaryCard}>
@@ -1294,9 +1432,13 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             <Animated.View entering={FadeInDown.delay(100).duration(400)}>
               <ServiceHeader
                 name={category.serviceCategoryName}
-                price={category.price}
-                originalPrice={category.originalPrice}
-                offerPrice={category.offerPrice}
+                price={newUserPricing.isEligible ? newUserPricing.unitPrice : category.price}
+                originalPrice={
+                  newUserPricing.isEligible
+                    ? Math.max(Number(category.originalPrice || 0), Number(category.price || 0))
+                    : category.originalPrice
+                }
+                offerPrice={newUserPricing.isEligible ? newUserPricing.unitPrice : category.offerPrice}
                 duration={category.durationInMinutes}
               />
             </Animated.View>
@@ -1304,9 +1446,11 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             {/* Special Offer Alert Banner */}
             {category && (
               (() => {
-                const currentPrice = category.offerPrice != null ? Number(category.offerPrice) : Number(category.price || 0);
-                const origPrice = (category.originalPrice != null && Number(category.originalPrice) > currentPrice)
-                  ? Number(category.originalPrice)
+                const baseCurrentPrice = category.offerPrice != null ? Number(category.offerPrice) : Number(category.price || 0);
+                const currentPrice = newUserPricing.isEligible ? newUserPricing.unitPrice : baseCurrentPrice;
+                const rawOrig = Math.max(Number(category.originalPrice || 0), Number(category.price || 0));
+                const origPrice = rawOrig > currentPrice
+                  ? rawOrig
                   : Math.round((currentPrice * 1.35) / 10) * 10;
                 const hasDiscount = origPrice > currentPrice;
                 const discountPercent = hasDiscount ? Math.round(((origPrice - currentPrice) / origPrice) * 100) : 0;
@@ -1349,19 +1493,24 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             )}
 
             {/* Quantity Selector */}
-            <Animated.View entering={FadeInDown.delay(300).duration(400)}>
-              <QuantitySelector
-                quantity={quantity}
-                onIncrease={handleQuantityIncrease}
-                onDecrease={handleQuantityDecrease}
-                label="How many services needed?"
-              />
-            </Animated.View>
+            {isRegionAllowed && (
+              <Animated.View entering={FadeInDown.delay(300).duration(400)}>
+                <QuantitySelector
+                  quantity={quantity}
+                  onIncrease={handleQuantityIncrease}
+                  onDecrease={handleQuantityDecrease}
+                  label="How many services needed?"
+                />
+              </Animated.View>
+            )}
           </>
         )}
 
-        {/* SERVICE LOCATION SELECTOR CARD */}
-        <TouchableOpacity
+        {/* Service Location, Booking Mode Selector & Slots - Only when region is allowed */}
+        {isRegionAllowed && (
+          <>
+            {/* SERVICE LOCATION SELECTOR CARD */}
+            <TouchableOpacity
           style={styles.locationCard}
           onPress={() => setShowAddressModal(true)}
           activeOpacity={0.88}
@@ -1427,9 +1576,8 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
         </TouchableOpacity>
 
 
-        {/* Booking Mode Selector */}
-        <Animated.View entering={FadeInDown.delay(400).duration(400)}>
-          <BookingModeSelector
+            <Animated.View entering={FadeInDown.delay(400).duration(400)}>
+              <BookingModeSelector
             selectedMode={bookingMode}
             onModeChange={(mode: 'now' | 'schedule' | 'recurring') => {
               if (mode === 'recurring') {
@@ -1494,7 +1642,10 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
               homeHelper={isV2 ? {
                 date: availability.date, selectedStart, slots: availability.slots,
                 state: availability.state, error: availability.error,
-                canCheck: availability.canCheck, refresh: availability.refresh,
+                canCheck: availability.canCheck, fallbackFromToday: availability.fallbackFromToday,
+                tomorrow: availability.tomorrow,
+                onSelectDate: day => { setV2Day(day); setV2Selection(undefined); },
+                refresh: availability.refresh,
                 select: start => setV2Selection({ key: availability.queryKey, start }),
               } : undefined}
               serviceCategoryId={serviceCategoryId || category?._id}
@@ -1567,6 +1718,8 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
             
           </TouchableOpacity>  */}
         </Animated.View>
+          </>
+        )}
         
 
 
@@ -1576,104 +1729,150 @@ const ServiceBookingScreen: React.FC<Props> = ({ route }) => {
 
         {/* Bottom Action Bar */}
         <View style={[styles.bottomBar, { paddingBottom: safeBottom }]}>
-
-          {/* Coupon Input Section */}
-          <View style={styles.couponSection}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
-              <Ionicons name="pricetag-outline" size={20} color={theme.colors.primary} style={{ marginRight: 8 }} />
-              {appliedCoupon ? (
-                <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <AppText weight="bold" style={{ color: theme.colors.success }}>{appliedCoupon.code} Applied</AppText>
-                  <TouchableOpacity onPress={removeCoupon} style={{ padding: 4 }}>
-                    <Ionicons name="close-circle" size={20} color={theme.colors.danger} />
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <View style={styles.couponInputContainer}>
-                  <TextInput
-                    style={styles.couponInput}
-                    placeholder="Enter Coupon Code"
-                    placeholderTextColor={theme.colors.textMuted}
-                    value={couponCode}
-                    onChangeText={(text) => {
-                      setCouponCode(text.toUpperCase());
-                      setCouponError('');
-                    }}
-                    autoCapitalize="characters"
-                  />
-                  <TouchableOpacity
-                    style={[styles.applyButton, !couponLoading && !couponCode.trim() && styles.applyButtonDisabled]}
-                    onPress={applyCoupon}
-                    disabled={couponLoading || !couponCode.trim()}
-                  >
-                    {couponLoading ? (
-                      <ActivityIndicator size="small" color="#fff" />
-                    ) : (
-                      <AppText weight="bold" style={{ color: '#fff', fontSize: 12 }}>APPLY</AppText>
-                    )}
-                  </TouchableOpacity>
-                </View>
-              )}
-            </View>
-            {couponError ? (
-              <AppText size="small" color="danger" style={{ marginTop: 4 }}>{couponError}</AppText>
-            ) : null}
-          </View>
-
-          <View style={styles.priceDisplay}>
-            <AppText size="body" weight="semibold" style={{ flexShrink: 1 }}>
-              {isV2 ? 'Estimated total' : paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
-            </AppText>
-            <View style={{ alignItems: 'flex-end', flexShrink: 1 }}>
-              {discountAmount > 0 ? (
-                <AppText
-                  size="small"
-                  style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
-                >
-                  ₹{totalPrice}
-                </AppText>
-              ) : totalOriginalPrice > totalPrice ? (
-                <AppText
-                  size="small"
-                  style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
-                >
-                  ₹{totalOriginalPrice}
-                </AppText>
-              ) : null}
-              <AppText
-                weight="bold"
-                size="h1"
-                style={styles.totalAmount}
-              >
-                ₹{paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) : (totalPrice - discountAmount)}
-              </AppText>
-            </View>
-          </View>
-
           {isRegionAllowed ? (
-            <AppButton
-              title={
-                isComingSoon(category?.status)
-                  ? 'Coming Soon - Booking Unavailable'
-                  : (booking || paying)
-                    ? 'Processing Payment...'
-                    : bookingMode === 'schedule'
-                      ? (paymentType === 'ADVANCE' ? 'Pay Advance & Schedule' : 'Pay & Schedule')
-                      : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay & Book')
-              }
-              disabled={isComingSoon(category?.status) || booking || paying || checkout.busy || !checkout.ready ||
-                Boolean(checkout.attempt) || !routeReady || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
-              onPress={handleBookNow}
-              loading={booking || paying}
-              variant="primary"
-              style={styles.bookButton}
-              textStyle={styles.bookButtonText}
-            />
+            <>
+              {/* Coupon Input Section */}
+              <View style={styles.couponSection}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+                  <Ionicons name="pricetag-outline" size={20} color={theme.colors.primary} style={{ marginRight: 8 }} />
+                  {appliedCoupon ? (
+                    <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <AppText weight="bold" style={{ color: theme.colors.success }}>{appliedCoupon.code} Applied</AppText>
+                      <TouchableOpacity onPress={removeCoupon} style={{ padding: 4 }}>
+                        <Ionicons name="close-circle" size={20} color={theme.colors.danger} />
+                      </TouchableOpacity>
+                    </View>
+                  ) : (
+                    <View style={styles.couponInputContainer}>
+                      <TextInput
+                        style={styles.couponInput}
+                        placeholder="Enter Coupon Code"
+                        placeholderTextColor={theme.colors.textMuted}
+                        value={couponCode}
+                        onChangeText={(text) => {
+                          setCouponCode(text.toUpperCase());
+                          setCouponError('');
+                        }}
+                        autoCapitalize="characters"
+                      />
+                      <TouchableOpacity
+                        style={[styles.applyButton, !couponLoading && !couponCode.trim() && styles.applyButtonDisabled]}
+                        onPress={applyCoupon}
+                        disabled={couponLoading || !couponCode.trim()}
+                      >
+                        {couponLoading ? (
+                          <ActivityIndicator size="small" color="#fff" />
+                        ) : (
+                          <AppText weight="bold" style={{ color: '#fff', fontSize: 12 }}>APPLY</AppText>
+                        )}
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+                {couponError ? (
+                  <AppText size="small" color="danger" style={{ marginTop: 4 }}>{couponError}</AppText>
+                ) : null}
+              </View>
+
+              <View style={styles.priceDisplay}>
+                <AppText size="body" weight="semibold" style={{ flexShrink: 1 }}>
+                  {isV2 ? 'Estimated total' : paymentType === 'ADVANCE' ? 'Advance to Pay:' : 'Total:'}
+                </AppText>
+                <View style={{ alignItems: 'flex-end', flexShrink: 1 }}>
+                  {discountAmount > 0 ? (
+                    <AppText
+                      size="small"
+                      style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
+                    >
+                      ₹{totalPrice}
+                    </AppText>
+                  ) : totalOriginalPrice > totalPrice ? (
+                    <AppText
+                      size="small"
+                      style={{ color: theme.colors.textMuted, textDecorationLine: 'line-through' }}
+                    >
+                      ₹{totalOriginalPrice}
+                    </AppText>
+                  ) : null}
+                  <AppText
+                    weight="bold"
+                    size="h1"
+                    style={styles.totalAmount}
+                  >
+                    ₹{paymentType === 'ADVANCE' ? Math.round((totalPrice - discountAmount) * 0.18) : (totalPrice - discountAmount)}
+                  </AppText>
+                </View>
+              </View>
+
+              {(() => {
+                let disabledReason: string | null = null;
+                if (isComingSoon(category?.status)) {
+                  disabledReason = 'This service is coming soon and cannot be booked yet.';
+                } else if (!booking && !paying && !checkout.busy) {
+                  if (!checkout.ready || Boolean(checkout.attempt)) {
+                    disabledReason = 'Complete or cancel your active Home Helper checkout above before starting a new booking.';
+                  } else if (!routeReady) {
+                    disabledReason = routeError || 'Checking booking availability for this service...';
+                  } else if (!selectedAddress) {
+                    disabledReason = 'Service address is not selected. Please add or select an address above to book.';
+                  } else if (!selectedAddress.flatNo || !selectedAddress.apartmentName) {
+                    disabledReason = 'Address details incomplete. Please add House/Flat No. and Building Name above.';
+                  } else if (isV2 && !selectedStart) {
+                    if (availability.state === 'loading') {
+                      disabledReason = 'Checking available time slots for your address...';
+                    } else if (availability.state === 'error') {
+                      disabledReason = availability.error || 'Could not load available time slots. Please retry.';
+                    } else if (!availability.slots?.length) {
+                      disabledReason = 'No time slots available for the selected date. Please try another date.';
+                    } else {
+                      disabledReason = 'Please select an available time slot above to continue.';
+                    }
+                  } else if (!isV2 && bookingMode === 'schedule' && (!selectedDate || !selectedTime)) {
+                    if (!selectedDate && !selectedTime) {
+                      disabledReason = 'Please select a date and time above to schedule your booking.';
+                    } else if (!selectedDate) {
+                      disabledReason = 'Please select a date above to schedule your booking.';
+                    } else {
+                      disabledReason = 'Please select a time above to schedule your booking.';
+                    }
+                  }
+                }
+
+                if (!disabledReason) return null;
+                return (
+                  <View style={styles.disabledReasonBanner}>
+                    <Ionicons name="information-circle" size={18} color="#B45309" style={{ marginTop: 1 }} />
+                    <AppText size="small" weight="medium" style={styles.disabledReasonText}>
+                      {disabledReason}
+                    </AppText>
+                  </View>
+                );
+              })()}
+
+              <AppButton
+                title={
+                  isComingSoon(category?.status)
+                    ? 'Coming Soon - Booking Unavailable'
+                    : (booking || paying)
+                      ? 'Processing Payment...'
+                      : bookingMode === 'schedule'
+                        ? (paymentType === 'ADVANCE' ? 'Pay Advance & Schedule' : 'Pay & Schedule')
+                        : (paymentType === 'ADVANCE' ? 'Pay Advance & Book' : 'Pay & Book')
+                }
+                disabled={isComingSoon(category?.status) || booking || paying || checkout.busy || !checkout.ready ||
+                  Boolean(checkout.attempt) || !routeReady || (isV2 ? !selectedStart : bookingMode === 'schedule' && (!selectedDate || !selectedTime))}
+                onPress={handleBookNow}
+                loading={booking || paying}
+                variant="primary"
+                style={styles.bookButton}
+                textStyle={styles.bookButtonText}
+              />
+            </>
           ) : (
             <View style={styles.unavailableContainer}>
-              <Ionicons name="alert-circle-outline" size={20} color={theme.colors.danger || '#FF3B30'} style={{ marginRight: 6 }} />
-              <AppText size="small" color="danger" weight="semibold">
-                Unavailable in your region
+              <Ionicons name="time-outline" size={20} color="#EA580C" style={{ marginRight: 6 }} />
+              <AppText size="small" weight="semibold" style={{ color: '#EA580C' }}>
+                Coming soon to your region • Booking unavailable
               </AppText>
             </View>
           )}
@@ -2104,6 +2303,23 @@ const createStyles = (theme: any) =>
       minHeight: 50,
       paddingHorizontal: 12,
       borderRadius: theme.radius.md,
+    },
+    disabledReasonBanner: {
+      flexDirection: 'row',
+      alignItems: 'flex-start',
+      gap: 8,
+      backgroundColor: '#FEF3C7',
+      borderWidth: 1,
+      borderColor: '#FCD34D',
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      marginBottom: 10,
+    },
+    disabledReasonText: {
+      color: '#92400E',
+      flex: 1,
+      lineHeight: 18,
     },
     bookButtonText: {
       color: '#FFFFFF',

@@ -7,6 +7,7 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   Animated,
   Easing,
   KeyboardAvoidingView,
@@ -27,6 +28,10 @@ import type { AppTheme } from "@/src/theme";
 import { useTheme } from "@/src/theme/useTheme";
 import { useAuthContext } from "@/src/context/AuthContext";
 import { completeProfileAPI } from "@/src/api/auth";
+import { getAddressFromCoords } from "@/src/utils/location";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
+const SAVED_ADDRESSES_KEY = "gigiman_saved_addresses";
 
 // ✅ No native-only libraries — expo-location + Linking works in Expo Go
 
@@ -41,6 +46,47 @@ type LocationStatus =
 interface Coords {
   latitude: number;
   longitude: number;
+}
+
+const GPS_TIMEOUT_MS = 15000;
+const LAST_KNOWN_MAX_AGE_MS = 10 * 60 * 1000;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Rejects if the promise does not settle within `ms`. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("Location request timed out.")), ms);
+    promise.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); }
+    );
+  });
+}
+
+/**
+ * Ensures foreground location permission. App.tsx also requests the permission
+ * on startup; on Android two concurrent requests make the second one resolve
+ * as "denied" immediately, so we check first and retry once on a race.
+ */
+async function ensureLocationPermission(): Promise<boolean> {
+  const current = await Location.getForegroundPermissionsAsync();
+  if (current.status === "granted") return true;
+
+  try {
+    const req = await Location.requestForegroundPermissionsAsync();
+    if (req.status === "granted") return true;
+  } catch {
+    // a dialog may already be showing (startup request) – fall through to re-check
+  }
+
+  await sleep(800);
+  const again = await Location.getForegroundPermissionsAsync();
+  if (again.status === "granted") return true;
+  if (!again.canAskAgain) return false;
+
+  const retry = await Location.requestForegroundPermissionsAsync();
+  return retry.status === "granted";
 }
 
 // ─── SpinnerRing ─────────────────────────────────────────────────────────────
@@ -218,6 +264,7 @@ export default function CompleteProfileScreen() {
   const [coords, setCoords] = useState<Coords | null>(null);
   const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
   const [locationError, setLocationError] = useState("");
+  const [resolvedAddress, setResolvedAddress] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
 
@@ -227,57 +274,102 @@ export default function CompleteProfileScreen() {
     !submitting;
 
   // ── Location ─────────────────────────────────────────────────────────────
+  const requestIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const locationStatusRef = useRef<LocationStatus>("idle");
+  locationStatusRef.current = locationStatus;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const detectLocation = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+    const isStale = () => !mountedRef.current || requestId !== requestIdRef.current;
+
     setLocationStatus("detecting");
     setLocationError("");
     setCoords(null);
+    setResolvedAddress("");
 
     try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
+      const granted = await ensureLocationPermission();
+      if (isStale()) return;
 
-      if (status !== "granted") {
+      if (!granted) {
         setLocationStatus("permission-denied");
         setLocationError(
-          "Location permission is required. Please allow it and retry."
+          "Location permission is required. Please allow it in Settings and retry."
         );
         return;
       }
 
-      // Check if GPS/location services are on (works on both Android & iOS)
-      const servicesEnabled = await Location.hasServicesEnabledAsync();
+      // On Android, show the system "Turn on location" dialog if GPS is off
+      // instead of failing immediately.
+      let servicesEnabled = await Location.hasServicesEnabledAsync();
+      if (!servicesEnabled && Platform.OS === "android") {
+        try {
+          await Location.enableNetworkProviderAsync();
+          servicesEnabled = await Location.hasServicesEnabledAsync();
+        } catch {
+          // user tapped "No thanks"
+        }
+      }
+      if (isStale()) return;
+
       if (!servicesEnabled) {
         setLocationStatus("error");
         setLocationError(
-          "Location services are off. Tap 'Open Settings' to enable them."
+          "Location services are off. Turn them on and tap Retry."
         );
-        // Show a native alert offering to open device settings
         Alert.alert(
           "Location Services Off",
           "Please turn on Location Services so we can find nearby professionals for you.",
           [
             { text: "Cancel", style: "cancel" },
-            {
-              text: "Open Settings",
-              onPress: () => Linking.openSettings(),
-            },
+            { text: "Open Settings", onPress: () => Linking.openSettings() },
           ]
         );
         return;
       }
 
-      const loc = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
-      });
+      // Fresh fix with a timeout (High accuracy can hang forever indoors),
+      // falling back to the last known position.
+      let loc: Location.LocationObject | null = null;
+      try {
+        loc = await withTimeout(
+          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+          GPS_TIMEOUT_MS
+        );
+      } catch (gpsErr) {
+        console.warn("getCurrentPositionAsync failed, using last known:", gpsErr);
+        loc = await Location.getLastKnownPositionAsync({
+          maxAge: LAST_KNOWN_MAX_AGE_MS,
+        }).catch(() => null);
+      }
+      if (isStale()) return;
 
-      if (!loc?.coords) throw new Error("Unable to read coordinates.");
+      const lat = loc?.coords?.latitude;
+      const lng = loc?.coords?.longitude;
+      if (typeof lat !== "number" || typeof lng !== "number" || !isFinite(lat) || !isFinite(lng)) {
+        throw new Error("Couldn't get a GPS fix. Move near a window and tap Retry.");
+      }
 
-      setCoords({
-        latitude: loc.coords.latitude,
-        longitude: loc.coords.longitude,
-      });
+      setCoords({ latitude: lat, longitude: lng });
       setLocationStatus("success");
       setLocationError("");
+
+      // Resolve a readable address in the background (doesn't block Continue)
+      getAddressFromCoords(lat, lng)
+        .then((addr) => {
+          if (!isStale() && addr) setResolvedAddress(addr);
+        })
+        .catch(() => {});
     } catch (err: any) {
+      if (isStale()) return;
       setLocationStatus("error");
       setLocationError(
         err?.message || "Could not detect location. Please retry."
@@ -290,6 +382,20 @@ export default function CompleteProfileScreen() {
     detectLocation();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Re-detect automatically when the user comes back from Settings
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (state) => {
+      if (
+        state === "active" &&
+        (locationStatusRef.current === "error" ||
+          locationStatusRef.current === "permission-denied")
+      ) {
+        detectLocation();
+      }
+    });
+    return () => sub.remove();
+  }, [detectLocation]);
+
   // ── Submit ────────────────────────────────────────────────────────────────
   const handleSubmit = async () => {
     if (!fullName.trim()) {
@@ -298,7 +404,7 @@ export default function CompleteProfileScreen() {
     }
     if (locationStatus !== "success" || !coords) {
       setLocationError("Please enable your location to continue.");
-      if (locationStatus === "idle" || locationStatus === "error") {
+      if (locationStatus !== "detecting") {
         detectLocation();
       }
       return;
@@ -306,12 +412,52 @@ export default function CompleteProfileScreen() {
 
     try {
       setSubmitting(true);
+      let finalAddress = resolvedAddress;
+      if (!finalAddress) {
+        try {
+          finalAddress = await withTimeout(
+            getAddressFromCoords(coords.latitude, coords.longitude),
+            3500
+          );
+          if (finalAddress) setResolvedAddress(finalAddress);
+        } catch {
+          // Best-effort reverse geocode; backend also reverse-geocodes
+        }
+      }
+
       const res = await completeProfileAPI({
         fullName: fullName.trim(),
         latitude: coords.latitude,
         longitude: coords.longitude,
+        address: finalAddress || undefined,
         referralCode: referralCode.trim() || undefined,
+        whatsappConsent: true,
       });
+
+      // Replace any stale address cache (e.g. from a previous account on this
+      // device) with the addresses saved for this user, incl. detected location.
+      const savedAddresses = res.data?.user?.addresses;
+      if (Array.isArray(savedAddresses) && savedAddresses.length > 0) {
+        const normalizedAddresses = savedAddresses.map((a: any) => ({
+          ...a,
+          id: a._id || a.id,
+          _id: a._id || a.id,
+          line1: a.address || a.line1 || "",
+          address: a.address || a.line1 || "",
+          latitude: a.location?.coordinates?.[1] ?? a.latitude,
+          longitude: a.location?.coordinates?.[0] ?? a.longitude,
+        }));
+        await AsyncStorage.setItem(SAVED_ADDRESSES_KEY, JSON.stringify(normalizedAddresses));
+      } else {
+        await AsyncStorage.removeItem(SAVED_ADDRESSES_KEY);
+      }
+
+      const normalizedUser = {
+        ...res.data.user,
+        phone: res.data.user?.phone || res.data.user?.phoneNo || "",
+        profileCompleted: true,
+        isVerified: true,
+      };
 
   
       if (res.data.couponCode) {
@@ -323,11 +469,7 @@ export default function CompleteProfileScreen() {
               text: "OK",
               onPress: async () => {
                 await login({
-                  user: {
-                    ...res.data.user,
-                    profileCompleted: true,
-                    isVerified: true,
-                  },
+                  user: normalizedUser,
                   accessToken: res.data.token,
                   refreshToken: res.data.token,
                 });
@@ -337,11 +479,7 @@ export default function CompleteProfileScreen() {
         );
       } else {
         await login({
-          user: {
-            ...res.data.user,
-            profileCompleted: true,
-            isVerified: true,
-          },
+          user: normalizedUser,
           accessToken: res.data.token,
           refreshToken: res.data.token,
         });
@@ -433,6 +571,12 @@ export default function CompleteProfileScreen() {
           <View style={[s.locationCard, { backgroundColor: surface, borderColor: border }]}>
             <Text style={[s.fieldLabel, { color: text }]}>Current Location</Text>
             <LocationStatusRow status={locationStatus} theme={theme} />
+
+            {locationStatus === "success" && !!resolvedAddress && (
+              <Text style={[s.addressText, { color: textMuted }]} numberOfLines={2}>
+                {resolvedAddress}
+              </Text>
+            )}
 
             {!!locationError && locationStatus !== "success" && (
               <Text style={[s.inlineError, { color: danger }]}>{locationError}</Text>
@@ -595,6 +739,7 @@ const s = StyleSheet.create({
     borderWidth: 1,
   },
   inlineError: { fontSize: 13, fontWeight: "500" },
+  addressText: { fontSize: 13, lineHeight: 18 },
   retryBtn: {
     alignSelf: "flex-start",
     maxWidth: "100%",
@@ -616,6 +761,26 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderRadius: 12,
   },
+  consentCard: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+    padding: 14,
+    borderWidth: 1,
+    borderRadius: 12,
+  },
+  checkbox: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: 2,
+  },
+  consentCopy: { flex: 1, gap: 3 },
+  consentTitle: { fontSize: 13, fontWeight: "700", lineHeight: 18 },
+  consentDesc: { fontSize: 12, lineHeight: 17 },
   infoCopy: { flex: 1, gap: 4 },
   infoText: { fontSize: 13 },
   bottomBar: {

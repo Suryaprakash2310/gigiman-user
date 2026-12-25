@@ -1,6 +1,7 @@
-import { useNavigation, useRoute } from "@react-navigation/native";
+import { useFocusEffect, useNavigation, useRoute } from "@react-navigation/native";
 import axios from "axios";
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import * as Location from "expo-location";
 import {
   StyleSheet,
   View,
@@ -41,8 +42,22 @@ export default function MapPinLocationScreen() {
   const searchDebounceRef = useRef<any>(null);
   const selectedCoordsRef = useRef<{ latitude: number; longitude: number } | null>(null);
   const isSubmittingRef = useRef<boolean>(false);
+  const userInteractedRef = useRef<boolean>(false);
 
-  const [initialRegion, setInitialRegion] = useState<Region | null>(null);
+  const [initialRegion, setInitialRegion] = useState<Region | null>(() => {
+    if (route.params?.latitude && route.params?.longitude) {
+      const lat = Number(route.params.latitude);
+      const lng = Number(route.params.longitude);
+      selectedCoordsRef.current = { latitude: lat, longitude: lng };
+      return {
+        latitude: lat,
+        longitude: lng,
+        latitudeDelta: 0.008,
+        longitudeDelta: 0.008,
+      };
+    }
+    return null;
+  });
   const [address, setAddress] = useState<string>("");
   const [loadingAddress, setLoadingAddress] = useState<boolean>(false);
   const [locatingCurrent, setLocatingCurrent] = useState<boolean>(false);
@@ -74,45 +89,56 @@ export default function MapPinLocationScreen() {
       if (route.params?.latitude && route.params?.longitude) {
         const lat = Number(route.params.latitude);
         const lng = Number(route.params.longitude);
-        const regionData: Region = {
-          latitude: lat,
-          longitude: lng,
-          latitudeDelta: 0.008,
-          longitudeDelta: 0.008,
-        };
-
         selectedCoordsRef.current = { latitude: lat, longitude: lng };
-        setInitialRegion(regionData);
         if (route.params?.address) {
           setAddress(route.params.address);
         } else {
           reverseGeocode(lat, lng);
         }
-      } else {
-        const location = await getCurrentLocation();
+        return;
+      }
+
+      // Mount map immediately using last known location (or fallback) so there is no long spinner
+      const lastKnown = await Location.getLastKnownPositionAsync().catch(() => null);
+      const initialLat = lastKnown?.coords?.latitude ?? 10.805;
+      const initialLng = lastKnown?.coords?.longitude ?? 78.6856;
+      selectedCoordsRef.current = { latitude: initialLat, longitude: initialLng };
+      setInitialRegion({
+        latitude: initialLat,
+        longitude: initialLng,
+        latitudeDelta: 0.008,
+        longitudeDelta: 0.008,
+      });
+      if (lastKnown?.coords) {
+        reverseGeocode(initialLat, initialLng);
+      }
+
+      // Refine to live GPS in the background if the user hasn't moved the map yet
+      const location = await getCurrentLocation();
+      if (!userInteractedRef.current) {
         const regionData: Region = {
           latitude: location.latitude,
           longitude: location.longitude,
           latitudeDelta: 0.008,
           longitudeDelta: 0.008,
         };
-
         selectedCoordsRef.current = { latitude: location.latitude, longitude: location.longitude };
-        setInitialRegion(regionData);
+        mapRef.current?.animateToRegion(regionData, 450);
         reverseGeocode(location.latitude, location.longitude);
       }
-    } catch (error) {
-      console.log("Location init error:", error);
-      const fallbackLat = 10.805;
-      const fallbackLng = 78.6856;
-      selectedCoordsRef.current = { latitude: fallbackLat, longitude: fallbackLng };
-      setInitialRegion({
-        latitude: fallbackLat,
-        longitude: fallbackLng,
-        latitudeDelta: 0.008,
-        longitudeDelta: 0.008,
-      });
-      reverseGeocode(fallbackLat, fallbackLng);
+    } catch {
+      if (!selectedCoordsRef.current) {
+        const fallbackLat = 10.805;
+        const fallbackLng = 78.6856;
+        selectedCoordsRef.current = { latitude: fallbackLat, longitude: fallbackLng };
+        setInitialRegion({
+          latitude: fallbackLat,
+          longitude: fallbackLng,
+          latitudeDelta: 0.008,
+          longitudeDelta: 0.008,
+        });
+        reverseGeocode(fallbackLat, fallbackLng);
+      }
     }
   };
 
@@ -130,7 +156,7 @@ export default function MapPinLocationScreen() {
             headers: {
               "User-Agent": "gigi-user-app",
             },
-            timeout: 5000,
+            timeout: 3500,
           }
         );
 
@@ -143,13 +169,11 @@ export default function MapPinLocationScreen() {
 
       const fallback = await getAddressFromCoords(lat, lng);
       setAddress(fallback);
-    } catch (err) {
-      console.log("Reverse geocode error, using fallback:", err);
+    } catch {
       try {
         const fallback = await getAddressFromCoords(lat, lng);
         setAddress(fallback);
-      } catch (fallbackErr) {
-        console.log("Fallback geocode error:", fallbackErr);
+      } catch {
         setAddress(`Location (${lat.toFixed(4)}, ${lng.toFixed(4)})`);
       }
     } finally {
@@ -158,6 +182,7 @@ export default function MapPinLocationScreen() {
   };
 
   const onRegionChangeComplete = (regionData: Region) => {
+    userInteractedRef.current = true;
     selectedCoordsRef.current = {
       latitude: regionData.latitude,
       longitude: regionData.longitude,
@@ -169,7 +194,7 @@ export default function MapPinLocationScreen() {
 
     debounceRef.current = setTimeout(() => {
       reverseGeocode(regionData.latitude, regionData.longitude);
-    }, 500);
+    }, 350);
   };
 
   const handleLocateMe = async () => {
@@ -346,12 +371,16 @@ export default function MapPinLocationScreen() {
         params: returnParams,
         merge: true,
       });
-    } else if (navigation.canGoBack()) {
-      navigation.goBack();
     } else {
       navigation.navigate("AddEditAddress", returnParams);
     }
   };
+
+  useFocusEffect(
+    React.useCallback(() => {
+      isSubmittingRef.current = false;
+    }, [])
+  );
 
   useEffect(() => {
     initLocation();

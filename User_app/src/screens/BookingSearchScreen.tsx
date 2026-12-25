@@ -234,17 +234,22 @@ export default function BookingSearchScreen() {
 
     cancelInFlight.current = true;
     setCancelModalVisible(false);
-
+    if (!allowLegacyEvent(bookingId)) {
+      cancelInFlight.current = false;
+      navigation.replace("BookingDetails", { bookingId });
+      return;
+    }
     try {
       await BookingAPI.cancelBooking(bookingId, reason);
-      await refreshBooking(bookingId);
-    } catch (err) {
-      console.warn("Search cancel booking API error:", err);
+    } catch {
+      Alert.alert("Cancellation status", "Check booking details for the latest cancellation and refund status.");
     } finally {
+      const current = await refreshBooking(bookingId, true);
       cancelInFlight.current = false;
+      if (current?.status === "cancelled" && navigation.isFocused()) {
+        navigation.replace("BookingsMain", { activeTab: "history" });
+      }
     }
-
-    navigation.navigate("BookingsMain", { activeTab: "history" });
   };
 
   const handleShowInfo = () => {

@@ -27,6 +27,8 @@ export type AuthUser = {
   city?: string;
   pincode?: string;
   addresses?: any[];
+  whatsappConsent?: boolean;
+  whatsappConsentAt?: string | null;
   location?: {
     type: "Point";
     coordinates: [number, number]; // [lng, lat]
@@ -80,6 +82,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await AsyncStorage.removeItem(USER_KEY);
     await AsyncStorage.removeItem(ACCESS_KEY);
     await AsyncStorage.removeItem(REFRESH_KEY);
+    // Don't leak this account's saved addresses to the next login on this device
+    await AsyncStorage.removeItem('gigiman_saved_addresses');
   };
 
   // 🔁 Restore session

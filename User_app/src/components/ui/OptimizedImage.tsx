@@ -45,8 +45,8 @@ export const prefetchImages = async (urls: string[]) => {
 
   try {
     await Promise.all(validUrls.map((url) => RNImage.prefetch(url).catch(() => false)));
-  } catch (e) {
-    console.log("Error prefetching images:", e);
+  } catch {
+    // Ignore prefetch errors
   }
 };
 
@@ -87,8 +87,7 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
           transition={transition}
           cachePolicy="disk"
           onLoad={() => setLoading(false)}
-          onError={(err: any) => {
-            console.log("[OptimizedImage] expo-image failed to load:", finalUrl, err?.error);
+          onError={() => {
             setLoading(false);
             setError(true);
           }}
@@ -109,8 +108,7 @@ export const OptimizedImage: React.FC<OptimizedImageProps> = ({
         style={StyleSheet.absoluteFillObject}
         resizeMode={contentFit === "contain" ? "contain" : "cover"}
         onLoadEnd={() => setLoading(false)}
-        onError={(e) => {
-          console.log("[OptimizedImage] RNImage failed to load:", finalUrl, e.nativeEvent?.error);
+        onError={() => {
           setLoading(false);
           setError(true);
         }}

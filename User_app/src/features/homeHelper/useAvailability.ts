@@ -41,14 +41,22 @@ export function useHomeHelperAvailability(
   selectedDay: string | undefined, addressKey: string, address?: string, longitude?: number, latitude?: number, duration?: number,
 ) {
   const [today, setToday] = useState(() => istDate());
-  const tomorrow = istDate(1, Date.parse(today + 'T00:00:00+05:30'));
-  const lastDay = istDate(6, Date.parse(today + 'T00:00:00+05:30'));
-  const date = scheduled
+  const todayMs = Date.parse(today + 'T00:00:00+05:30');
+  const tomorrow = istDate(1, todayMs);
+  const lastDay = istDate(6, todayMs);
+  const requestedDate = scheduled
     ? selectedDay && selectedDay >= tomorrow && selectedDay <= lastDay ? selectedDay : tomorrow
     : today;
-  const mode = scheduled ? 'scheduled' : 'instant';
-  const queryKey = JSON.stringify([categoryId, regionHint, date, mode, addressKey, duration]);
-  const [snapshot, setSnapshot] = useState<{ key: string; region: string; result: Result }>();
+  const requestedMode: 'instant' | 'scheduled' = scheduled ? 'scheduled' : 'instant';
+  const queryKey = JSON.stringify([categoryId, regionHint, requestedDate, requestedMode, addressKey, duration]);
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    region: string;
+    date: string;
+    effectiveMode: 'instant' | 'scheduled';
+    fallbackFromToday: boolean;
+    result: Result;
+  }>();
   const [refreshCount, setRefreshCount] = useState(0);
   const cachedRegion = useRef<{ addressKey: string; region: string } | undefined>(undefined);
   const hasCoordinates = Number.isFinite(longitude) && Number.isFinite(latitude);
@@ -77,12 +85,21 @@ export function useHomeHelperAvailability(
       if (!current) return;
       let result: Result;
       let region = '';
+      let resolvedDate = requestedDate;
+      let effectiveMode: 'instant' | 'scheduled' = requestedMode;
+      let fallbackFromToday = false;
       try {
         if (cachedRegion.current?.addressKey === addressKey) {
           region = cachedRegion.current.region;
         } else {
-          const { data } = await api.post('/booking/validate-region', hasCoordinates ? { coordinates: [longitude, latitude] } : { address }, { inlineServerErrors: true });
+          const payload = hasCoordinates
+            ? { ...(address ? { address } : {}), coordinates: [longitude, latitude] }
+            : { address };
+          const { data } = await api.post('/booking/validate-region', payload, { inlineServerErrors: true });
           if (!current) return;
+          if (data?.isAllowed === false) {
+            throw Object.assign(new Error(data?.message || 'Service is not available in your region.'), { isRegionBlocked: true });
+          }
           region = regionSlug(data?.detectedRegion);
           if (!data?.success || !region || ['unknown region', 'allowed_region'].includes(region)) {
             // The legacy location validator can omit a canonical city. The V2 checkout revalidates it.
@@ -91,18 +108,47 @@ export function useHomeHelperAvailability(
           if (!region) throw new Error('Service region is missing');
           if (region === regionSlug(data?.detectedRegion)) cachedRegion.current = { addressKey, region };
         }
-        const slots = await fetchAvailability({ region, serviceCategoryId: categoryId, date, mode }, undefined, duration);
+        let slots = await fetchAvailability({ region, serviceCategoryId: categoryId, date: requestedDate, mode: requestedMode }, undefined, duration);
+        if (!current) return;
+        if (!slots.some(slot => slot.availableCount > 0) && (!scheduled || !selectedDay)) {
+          const startOffset = scheduled ? 2 : 1;
+          for (let offset = startOffset; offset <= 6; offset++) {
+            const nextDate = istDate(offset, todayMs);
+            const nextSlots = await fetchAvailability({ region, serviceCategoryId: categoryId, date: nextDate, mode: 'scheduled' }, undefined, duration);
+            if (!current) return;
+            if (nextSlots.some(slot => slot.availableCount > 0)) {
+              slots = nextSlots;
+              resolvedDate = nextDate;
+              effectiveMode = 'scheduled';
+              fallbackFromToday = !scheduled;
+              break;
+            }
+          }
+        }
         result = { state: 'ready', slots };
       } catch (error) {
         result = { state: 'error', error: availabilityError(error) };
       }
       if (current) {
-        setSnapshot({ key: queryKey, region, result });
+        setSnapshot({ key: queryKey, region, date: resolvedDate, effectiveMode, fallbackFromToday, result });
       }
     });
     return () => { current = false; };
-  }, [active, categoryId, regionHint, date, mode, queryKey, refreshCount, addressKey, address, longitude, latitude, hasCoordinates, canCheck, duration]);
+  }, [active, categoryId, regionHint, requestedDate, requestedMode, scheduled, selectedDay, todayMs, queryKey, refreshCount, addressKey, address, longitude, latitude, hasCoordinates, canCheck, duration]);
 
-  const result: Result = snapshot?.key === queryKey ? snapshot.result : { state: 'loading' };
-  return { ...result, canCheck, region: snapshot?.key === queryKey ? snapshot.region : '', date, tomorrow, lastDay, queryKey, refresh, invalidate };
+  const isCurrent = snapshot?.key === queryKey;
+  const result: Result = isCurrent ? snapshot.result : { state: 'loading' };
+  return {
+    ...result,
+    canCheck,
+    region: isCurrent ? snapshot.region : '',
+    date: isCurrent ? snapshot.date : requestedDate,
+    effectiveMode: isCurrent ? snapshot.effectiveMode : requestedMode,
+    fallbackFromToday: isCurrent ? snapshot.fallbackFromToday : false,
+    tomorrow,
+    lastDay,
+    queryKey,
+    refresh,
+    invalidate,
+  };
 }

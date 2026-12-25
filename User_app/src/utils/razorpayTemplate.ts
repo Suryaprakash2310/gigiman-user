@@ -188,6 +188,7 @@ export const razorpayHTML = `
 
       <button id="pay-btn" type="button">Pay ₹__AMOUNT_RUPEES__ via Razorpay</button>
       <div id="loader" class="loader"></div>
+      <div id="load-error" style="display:none; color:#dc2626; font-size:13px; text-align:center; margin-top:10px;"></div>
       
       <div class="security-note">
         Click above to complete your payment securely.
@@ -196,21 +197,21 @@ export const razorpayHTML = `
 
     <script>
       var options = {
-        key: "__KEY__",
-        amount: "__AMOUNT__",
-        currency: "__CURRENCY__",
+        key: "__JS_KEY__",
+        amount: Number("__AMOUNT__") || 0,
+        currency: "__JS_CURRENCY__",
         name: "Gigiman",
-        description: "__DESCRIPTION__",
-        order_id: "__ORDER_ID__",
+        description: "__JS_DESCRIPTION__",
+        order_id: "__JS_ORDER_ID__",
 
         prefill: {
-          name: "__PREFILL_NAME__",
-          email: "__PREFILL_EMAIL__",
-          contact: "__PREFILL_CONTACT__"
+          name: "__JS_PREFILL_NAME__",
+          email: "__JS_PREFILL_EMAIL__",
+          contact: "__JS_PREFILL_CONTACT__"
         },
         notes: {
-          service: "__SERVICE_NAME__",
-          convenience_fee: "₹__CONVENIENCE_FEE__"
+          service: "__JS_SERVICE_NAME__",
+          convenience_fee: "₹__JS_CONVENIENCE_FEE__"
         },
 
         handler: function (response) {
@@ -257,37 +258,80 @@ export const razorpayHTML = `
         }
       };
 
+      var razorpayLoadAttempts = 0;
+
+      function postPaymentFailure(reason) {
+        try {
+          var rn = window.ReactNativeWebView || (window.parent && window.parent.ReactNativeWebView);
+          if (rn && rn.postMessage) {
+            rn.postMessage(JSON.stringify({
+              success: false,
+              reason: reason || "payment_failed"
+            }));
+          }
+        } catch (err) {
+          console.error("Failed postMessage error:", err);
+        }
+      }
+
       function startPayment() {
+        var payBtn = document.getElementById('pay-btn');
+        var loader = document.getElementById('loader');
+        var errBox = document.getElementById('load-error');
+        if (errBox) {
+          errBox.style.display = 'none';
+          errBox.textContent = '';
+        }
+
+        if (!options.key || !options.order_id || !(options.amount > 0)) {
+          if (loader) loader.style.display = 'none';
+          if (payBtn) payBtn.style.display = 'block';
+          if (errBox) {
+            errBox.textContent = 'Invalid payment order details. Please close and try again.';
+            errBox.style.display = 'block';
+          }
+          postPaymentFailure('Invalid payment order details');
+          return;
+        }
+
         if (typeof Razorpay === 'undefined') {
-          document.getElementById('pay-btn').style.display = 'none';
-          document.getElementById('loader').style.display = 'block';
+          razorpayLoadAttempts += 1;
+          if (razorpayLoadAttempts > 40) {
+            if (loader) loader.style.display = 'none';
+            if (payBtn) {
+              payBtn.textContent = 'Retry Payment via Razorpay';
+              payBtn.style.display = 'block';
+            }
+            if (errBox) {
+              errBox.textContent = 'Payment gateway is taking longer than expected. Tap above to retry.';
+              errBox.style.display = 'block';
+            }
+            return;
+          }
+          if (payBtn) payBtn.style.display = 'none';
+          if (loader) loader.style.display = 'block';
           setTimeout(startPayment, 250);
           return;
         }
         try {
+          razorpayLoadAttempts = 0;
           var rzp = new Razorpay(options);
           rzp.on('payment.failed', function (resp) {
-            try {
-              var rn = window.ReactNativeWebView || (window.parent && window.parent.ReactNativeWebView);
-              if (rn && rn.postMessage) {
-                rn.postMessage(JSON.stringify({
-                  success: false,
-                  reason: resp.error ? resp.error.description : "payment_failed"
-                }));
-              }
-            } catch (err) {
-              console.error("Failed postMessage error:", err);
-            }
+            postPaymentFailure(resp.error ? resp.error.description : "payment_failed");
           });
           rzp.open();
         } catch (e) {
-          document.getElementById('loader').style.display = 'none';
-          document.getElementById('pay-btn').style.display = 'block';
-          alert("Error opening payment window: " + e.message);
+          if (loader) loader.style.display = 'none';
+          if (payBtn) payBtn.style.display = 'block';
+          if (errBox) {
+            errBox.textContent = "Error opening payment window: " + e.message;
+            errBox.style.display = 'block';
+          }
         }
       }
 
       document.getElementById('pay-btn').onclick = function() {
+        razorpayLoadAttempts = 0;
         startPayment();
       };
 

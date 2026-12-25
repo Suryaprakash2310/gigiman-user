@@ -54,7 +54,7 @@ const SubServiceList: React.FC<SubServiceListProps> = ({
       >
         <View style={styles.itemContent}>
           <View style={styles.nameRow}>
-            <AppText weight="semibold" size="body" color="text">
+            <AppText weight="semibold" size="body" color="text" style={styles.nameText}>
               {name}
             </AppText>
             {badgeConfig && (
@@ -147,8 +147,13 @@ const createStyles = (theme: any) =>
     nameRow: {
       flexDirection: 'row',
       alignItems: 'center',
+      flexWrap: 'wrap',
       gap: 8,
       flex: 1,
+      marginRight: 8,
+    },
+    nameText: {
+      flexShrink: 1,
     },
     badge: {
       paddingHorizontal: 6,

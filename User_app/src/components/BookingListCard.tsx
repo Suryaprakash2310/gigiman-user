@@ -4,6 +4,10 @@ import AppText from "@/src/components/ui/AppText";
 import { BookingItem } from "@/src/context/BookingContext";
 import { useTheme } from "@/src/theme/useTheme";
 import { checkoutStatus } from "@/src/features/homeHelper/contract";
+import {
+  getApprovedExtraServices,
+  getRemainingPaymentAmount,
+} from "@/src/utils/bookingPayment";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import React from "react";
@@ -13,9 +17,15 @@ interface Props {
   booking: BookingItem;
   onPress: () => void;
   onReviewPress?: () => void;
+  onPayRemainingPress?: () => void;
 }
 
-export default function BookingListCard({ booking, onPress, onReviewPress }: Props) {
+export default function BookingListCard({
+  booking,
+  onPress,
+  onReviewPress,
+  onPayRemainingPress,
+}: Props) {
   const { theme } = useTheme();
   const styles = createStyles(theme);
 
@@ -122,6 +132,8 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
   const hasOtp = !!(booking.otp && !["completed", "cancelled", "otp_verified", "in_progress"].includes(booking.status));
   const isInProgress = booking.status === "in_progress" || booking.status === "otp_verified";
   const duration = booking.durationInMinutes || 60;
+  const approvedExtras = getApprovedExtraServices(booking);
+  const remainingPaymentAmount = getRemainingPaymentAmount(booking);
 
   // Live timer for ongoing active service
   const [liveRemaining, setLiveRemaining] = React.useState<number | null>(null);
@@ -195,11 +207,11 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
                 weight="bold"
                 style={{ color: theme.colors.primary }}
               >
-                ₹{booking.paymentStatus === 'partially_paid' && booking.remainingAmount != null && booking.remainingAmount > 0
-                  ? booking.remainingAmount
+                ₹{remainingPaymentAmount > 0
+                  ? remainingPaymentAmount
                   : booking.totalPrice}
               </AppText>
-              {booking.paymentStatus === 'partially_paid' && booking.remainingAmount != null && booking.remainingAmount > 0 && (
+              {remainingPaymentAmount > 0 && (
                 <AppText size="caption" color="textMuted" style={{ fontSize: 10 }}>
                   Remaining Bal.
                 </AppText>
@@ -355,6 +367,26 @@ export default function BookingListCard({ booking, onPress, onReviewPress }: Pro
           <BookingProcessTracker booking={booking} compact={true} />
         )}
 
+        {/* Pay Remaining Balance Button (e.g. after adding extra service or advance payment) */}
+        {remainingPaymentAmount > 0 && onPayRemainingPress && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            style={[styles.payRemainingBtn, { backgroundColor: theme.colors.primary }]}
+            onPress={(e) => {
+              e.stopPropagation?.();
+              onPayRemainingPress();
+            }}
+            activeOpacity={0.85}
+          >
+            <Ionicons name="wallet-outline" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+            <AppText weight="bold" style={{ color: "#FFFFFF", fontSize: 13 }}>
+              {approvedExtras.length > 0
+                ? `Pay Remaining ₹${remainingPaymentAmount} (Extra Service)`
+                : `Pay Remaining ₹${remainingPaymentAmount}`}
+            </AppText>
+          </TouchableOpacity>
+        )}
+
         {/* Rate & Review Button for Completed Bookings (only if not yet reviewed) */}
         {booking.status === "completed" && !booking.isReviewed && onReviewPress && (
           <TouchableOpacity
@@ -507,5 +539,14 @@ const createStyles = (theme: any) =>
       backgroundColor: "#CCFBF1",
       borderWidth: 1,
       borderColor: "#99F6E4",
+    },
+    payRemainingBtn: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      marginTop: 10,
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      borderRadius: 10,
     },
   });

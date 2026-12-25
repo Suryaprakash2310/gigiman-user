@@ -51,6 +51,9 @@ export function selectedAvailableSlot(slots: Slot[], start?: string) {
 }
 
 export function availabilityError(error: unknown) {
+  if ((error as { isRegionBlocked?: boolean })?.isRegionBlocked && error instanceof Error && error.message) {
+    return error.message;
+  }
   return (error as { code?: string })?.code === 'ERR_NETWORK'
     ? 'Check your internet connection and try again.'
     : 'Availability is temporarily unavailable. Please try again.';
@@ -80,7 +83,7 @@ export function checkoutInputError(error: unknown) {
   const response = (error as ApiError)?.response;
   if (response?.status !== 400 || typeof response.data?.message !== 'string') return;
   const message = response.data.message;
-  if (/^(Invalid or inactive coupon code|Coupon is expired|Coupon usage limit|You have already redeemed this coupon|Minimum order value)/.test(message)) {
+  if (/^(Invalid or inactive coupon code|Coupon is expired|Coupon usage limit|You have already redeemed this coupon|Minimum order value|Service is not available in (?:your )?region)/.test(message)) {
     return message;
   }
 }

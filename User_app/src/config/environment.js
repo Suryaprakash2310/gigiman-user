@@ -1,4 +1,4 @@
-const DEV_API = 'http://10.191.6.29:5000/api';
+const DEV_API = 'http://127.0.0.1:5000/api';
 const dnsName = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,62}$/i;
 const privateSuffix = /\.(?:localhost|local|localdomain|internal|lan|home|test|invalid|example|onion)$/i;
 

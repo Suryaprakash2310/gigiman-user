@@ -47,10 +47,11 @@ const parseAddressObject = (addr: any) => {
   let receiverName = addr.receiverName || "";
   const fullStr = addr.line1 || addr.address || "";
 
-  if ((!flatNo || !apartmentName || !area) && fullStr) {
+  if ((!flatNo || !apartmentName || !area) && fullStr && !/^Current Location\s*\(/i.test(fullStr)) {
     const flatMatch = fullStr.match(/Flat\/House\s+([^,]+)/i);
     const floorMatch = fullStr.match(/Floor\s+([^,]+)/i);
     const nearMatch = fullStr.match(/Near\s+([^,]+)/i);
+    const hasStructuredPrefix = Boolean(flatMatch || floorMatch || nearMatch);
 
     if (flatMatch && !flatNo) flatNo = flatMatch[1].trim();
     if (floorMatch && !floor) floor = floorMatch[1].trim();
@@ -64,7 +65,7 @@ const parseAddressObject = (addr: any) => {
         !p.toLowerCase().startsWith("near")
     );
 
-    if (!apartmentName && cleanParts.length > 1) {
+    if (hasStructuredPrefix && !apartmentName && cleanParts.length > 1) {
       apartmentName = cleanParts[0];
       if (!area) area = cleanParts.slice(1).join(", ");
     } else if (!area) {
@@ -366,8 +367,8 @@ export default function AddEditAddressScreen() {
           list.push(finalAddressObj);
         }
         await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-      } catch (storageErr) {
-        console.log("Failed to sync new address to AsyncStorage:", storageErr);
+      } catch {
+        // Ignore AsyncStorage sync failure
       }
 
       // 2. Server API call to store all details in the backend

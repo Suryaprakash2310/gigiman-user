@@ -76,7 +76,7 @@ export default function PersonalDetailsScreen() {
       </ScrollView>
 
       <View style={styles.footer}>
-        <AppButton title="Save Changes" onPress={() => console.log("SAVE")} />
+        <AppButton title="Save Changes" onPress={() => {}} />
       </View>
     </View>
   );

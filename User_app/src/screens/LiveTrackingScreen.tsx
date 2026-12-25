@@ -80,7 +80,6 @@
 //     // Handle phone call
 //     const handleCall = () => {
 //         // Phone will be available when backend includes it
-//         console.log("Call technician");
 //     };
 
 //     if (!booking) {

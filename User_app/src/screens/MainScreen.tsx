@@ -34,7 +34,7 @@ import {
   sortServicesByAvailability,
 } from "@/src/utils/serviceStatus";
 import type { BottomTabNavigationProp } from "@react-navigation/bottom-tabs";
-import { useNavigation } from "@react-navigation/native";
+import { useFocusEffect, useNavigation } from "@react-navigation/native";
 import * as Clipboard from "expo-clipboard";
 import { AvailableCoupon, CouponAPI } from "../api/coupon.api";
 import { getBanners, getPopularServices } from "../api/dashboard.api";
@@ -93,6 +93,39 @@ export default function HomeScreen() {
   const [loadingBanners, setLoadingBanners] = useState(true);
   const [coupons, setCoupons] = useState<AvailableCoupon[]>([]);
   const [loadingCoupons, setLoadingCoupons] = useState(true);
+  const [apiRegionRestricted, setApiRegionRestricted] = useState(false);
+  const [activeRegion, setActiveRegion] = useState("");
+
+  const [savedDefaultAddr, setSavedDefaultAddr] = useState<any>(null);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      AsyncStorage.getItem("gigiman_saved_addresses")
+        .then((raw) => {
+          if (!active || !raw) return;
+          const list = JSON.parse(raw);
+          if (Array.isArray(list) && list.length > 0) {
+            const def = list.find((a: any) => a.isDefault) || list[0];
+            setSavedDefaultAddr(def || null);
+          }
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, [])
+  );
+
+  const defaultAddr =
+    savedDefaultAddr ||
+    (user as any)?.addresses?.find((a: any) => a.isDefault) ||
+    (user as any)?.addresses?.[0];
+  const isRegionRestricted =
+    apiRegionRestricted ||
+    defaultAddr?.isRegionAllowed === false ||
+    defaultAddr?.regionAllowed === false ||
+    (!defaultAddr && ((user as any)?.isRegionAllowed === false || (user as any)?.regionAllowed === false));
 
   useEffect(() => {
     (async () => {
@@ -120,11 +153,23 @@ export default function HomeScreen() {
       <ScrollView showsVerticalScrollIndicator={false} bounces={false}>
 
         {/* ① HERO — Dark Forest, curved bottom */}
-        <HeroSection user={user} navigation={navigation} insets={insets} />
+        <HeroSection
+          user={user}
+          navigation={navigation}
+          insets={insets}
+          isRegionRestricted={isRegionRestricted}
+          activeRegion={activeRegion}
+        />
 
         {/* ② CATEGORIES — Lavender strip (no gap, hero curves into it) */}
         <View style={{ backgroundColor: C.catBg }}>
-          <CategorySection navigation={navigation} />
+          <CategorySection
+            navigation={navigation}
+            onRegionStatusChange={(restricted: boolean, regionName: string) => {
+              setApiRegionRestricted(restricted);
+              if (regionName) setActiveRegion(regionName);
+            }}
+          />
         </View>
 
         {/* ③ OFFERS — on lavender, if banners exist */}
@@ -164,7 +209,7 @@ export default function HomeScreen() {
 /* ══════════════════════════════════════════════════════════════════════
    ① HERO SECTION & TOP APP BAR (Native Mobile App Experience)
    ══════════════════════════════════════════════════════════════════════ */
-function HeroSection({ user, navigation, insets }: any) {
+function HeroSection({ user, navigation, insets, isRegionRestricted, activeRegion }: any) {
   const { unreadCount } = useNotifications();
   const { cartItems } = useCartContext();
 
@@ -197,11 +242,7 @@ function HeroSection({ user, navigation, insets }: any) {
               <AppText weight="bold" style={{ color: "#ffffff", fontSize: 20 }}>
                 Hi, {userName}
               </AppText>
-              {/* <Ionicons name="chevron-down" size={16} color="rgba(255,255,255,0.7)" style={{ marginLeft: 4 }} /> */}
             </View>
-            {/* <AppText style={{ color: "rgba(255,255,255,0.6)", fontSize: 12, marginTop: 1 }} numberOfLines={1}>
-              Hi, {userName} • Tap to set address
-            </AppText> */}
           </View>
         </View>
 
@@ -260,27 +301,45 @@ function HeroSection({ user, navigation, insets }: any) {
         <View style={hS.promoPattern} />
 
         <View style={hS.promoContent}>
-          {/* <View style={hS.promoTag}>
-            <Ionicons name="flash" size={12} color="#4ade80" />
-            <AppText weight="bold" style={hS.promoTagText}>
-              GIGIMAN EXPRESS
-            </AppText>
-          </View> */}
+          {isRegionRestricted && (
+            <View
+              style={[
+                hS.promoTag,
+                {
+                  backgroundColor: "rgba(245, 158, 11, 0.16)",
+                  borderColor: "rgba(245, 158, 11, 0.35)",
+                  borderWidth: 1,
+                },
+              ]}
+            >
+              <Ionicons name="time-outline" size={12} color="#fbbf24" />
+              <AppText weight="bold" style={[hS.promoTagText, { color: "#fbbf24" }]}>
+                {activeRegion ? `COMING SOON • ${activeRegion.toUpperCase()}` : "COMING SOON TO YOUR AREA"}
+              </AppText>
+            </View>
+          )}
 
           <AppText weight="bold" style={hS.promoTitle}>
-            Quality Home Care{"\n"}At Your Doorstep
+            {isRegionRestricted
+              ? "We Will Be\nComing Soon!"
+              : "Quality Home Care\nAt Your Doorstep"}
           </AppText>
 
           <AppText style={hS.promoSubtitle}>
-            Certified professionals • 100% Guaranteed
+            {isRegionRestricted
+              ? "Services are not available at your default address yet. Stay tuned!"
+              : "Certified professionals • 100% Guaranteed"}
           </AppText>
 
           <Pressable
             onPress={() => navigation.navigate("ServiceTab")}
-            style={({ pressed }) => [hS.ctaButton, { opacity: pressed ? 0.85 : 1 }]}
+            style={({ pressed }) => [
+              hS.ctaButton,
+              { opacity: pressed ? 0.85 : 1 },
+            ]}
           >
             <AppText weight="bold" style={hS.ctaText}>
-              Explore Services
+              {isRegionRestricted ? "Browse Services" : "Explore Services"}
             </AppText>
             <Ionicons name="arrow-forward" size={14} color="#0D2A1A" style={{ marginLeft: 6 }} />
           </Pressable>
@@ -288,18 +347,37 @@ function HeroSection({ user, navigation, insets }: any) {
 
         {/* Floating Quick Benefit Chips on Right Side */}
         <View style={hS.benefitColumn}>
-          <View style={hS.benefitChip}>
-            <Ionicons name="star" size={12} color="#f59e0b" />
-            <AppText weight="bold" style={hS.benefitText}>4.9★ Rated</AppText>
-          </View>
-          <View style={hS.benefitChip}>
-            <Ionicons name="shield-checkmark" size={12} color="#4ade80" />
-            <AppText weight="bold" style={hS.benefitText}>Verified</AppText>
-          </View>
-          <View style={hS.benefitChip}>
-            <Ionicons name="time" size={12} color="#38bdf8" />
-            <AppText weight="bold" style={hS.benefitText}>Fast Arrival</AppText>
-          </View>
+          {isRegionRestricted ? (
+            <>
+              <View style={hS.benefitChip}>
+                <Ionicons name="rocket-outline" size={12} color="#fbbf24" />
+                <AppText weight="bold" style={hS.benefitText}>Launching Soon</AppText>
+              </View>
+              <View style={hS.benefitChip}>
+                <Ionicons name="shield-checkmark" size={12} color="#4ade80" />
+                <AppText weight="bold" style={hS.benefitText}>Verified</AppText>
+              </View>
+              <View style={hS.benefitChip}>
+                <Ionicons name="sparkles-outline" size={12} color="#38bdf8" />
+                <AppText weight="bold" style={hS.benefitText}>Quality Care</AppText>
+              </View>
+            </>
+          ) : (
+            <>
+              <View style={hS.benefitChip}>
+                <Ionicons name="star" size={12} color="#f59e0b" />
+                <AppText weight="bold" style={hS.benefitText}>4.9★ Rated</AppText>
+              </View>
+              <View style={hS.benefitChip}>
+                <Ionicons name="shield-checkmark" size={12} color="#4ade80" />
+                <AppText weight="bold" style={hS.benefitText}>Verified</AppText>
+              </View>
+              <View style={hS.benefitChip}>
+                <Ionicons name="time" size={12} color="#38bdf8" />
+                <AppText weight="bold" style={hS.benefitText}>Fast Arrival</AppText>
+              </View>
+            </>
+          )}
         </View>
       </View>
     </View>
@@ -496,7 +574,7 @@ const hS = StyleSheet.create({
 
 const CACHE_KEY_SERVICES = "@gigiman_cached_services";
 
-function CategorySection({ navigation }: any) {
+function CategorySection({ navigation, onRegionStatusChange }: any) {
   const { user } = useAuthContext();
   const [services, setServices] = useState<DomainService[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
@@ -511,11 +589,24 @@ function CategorySection({ navigation }: any) {
 
   const fetchAndCacheServices = useCallback(async () => {
     try {
-      const defaultAddr = (user as any)?.addresses?.find((a: any) => a.isDefault) || (user as any)?.addresses?.[0];
-      const userRegion = (user as any)?.region || (user as any)?.city || defaultAddr?.city || defaultAddr?.region || "";
-      const userPincode = (user as any)?.pincode || (user as any)?.postalCode || defaultAddr?.pincode || defaultAddr?.postalCode || "";
-      const lat = (user as any)?.location?.coordinates?.[1] || defaultAddr?.location?.coordinates?.[1];
-      const lng = (user as any)?.location?.coordinates?.[0] || defaultAddr?.location?.coordinates?.[0];
+      let defaultAddr: any = null;
+      try {
+        const raw = await AsyncStorage.getItem("gigiman_saved_addresses");
+        if (raw) {
+          const list = JSON.parse(raw);
+          if (Array.isArray(list) && list.length > 0) {
+            defaultAddr = list.find((a: any) => a.isDefault) || list[0];
+          }
+        }
+      } catch {}
+      if (!defaultAddr) {
+        defaultAddr = (user as any)?.addresses?.find((a: any) => a.isDefault) || (user as any)?.addresses?.[0];
+      }
+
+      const userRegion = defaultAddr?.city || defaultAddr?.region || defaultAddr?.area || (user as any)?.region || (user as any)?.city || "";
+      const userPincode = defaultAddr?.pincode || defaultAddr?.postalCode || (user as any)?.pincode || (user as any)?.postalCode || "";
+      const lat = defaultAddr?.latitude ?? defaultAddr?.location?.coordinates?.[1] ?? (user as any)?.location?.coordinates?.[1];
+      const lng = defaultAddr?.longitude ?? defaultAddr?.location?.coordinates?.[0] ?? (user as any)?.location?.coordinates?.[0];
       const cacheKey = `${CACHE_KEY_SERVICES}_${userRegion || 'ALL'}`;
 
       const cachedData = await AsyncStorage.getItem(cacheKey);
@@ -533,13 +624,20 @@ function CategorySection({ navigation }: any) {
       }
 
       const res = await ServiceAPI.getServicesAPI(userRegion, userPincode, lat, lng);
+      let resolvedRegion = "";
       if (res?.currentRegion) {
-        const regStr = typeof res.currentRegion === "object" && res.currentRegion !== null
+        resolvedRegion = typeof res.currentRegion === "object" && res.currentRegion !== null
           ? (res.currentRegion.name || res.currentRegion.code || "")
           : String(res.currentRegion || "");
-        setActiveRegion(regStr);
+        setActiveRegion(resolvedRegion);
       }
-      if (res?.isRegionRestricted !== undefined) setIsRegionRestricted(Boolean(res.isRegionRestricted));
+      const restricted = res?.isRegionRestricted !== undefined
+        ? Boolean(res.isRegionRestricted)
+        : (res?.isBookingAllowed === false);
+      if (res?.isRegionRestricted !== undefined || res?.isBookingAllowed !== undefined) {
+        setIsRegionRestricted(restricted);
+        onRegionStatusChange?.(restricted, resolvedRegion);
+      }
 
       const rawList = res?.services || [];
       const activeServices = (rawList as DomainService[]).filter(
@@ -563,9 +661,11 @@ function CategorySection({ navigation }: any) {
     }
   }, [user]);
 
-  useEffect(() => {
-    fetchAndCacheServices();
-  }, [fetchAndCacheServices]);
+  useFocusEffect(
+    useCallback(() => {
+      fetchAndCacheServices();
+    }, [fetchAndCacheServices])
+  );
 
   const activeServices = useMemo(() => {
     return services.filter((service) => !isComingSoon(service.status));
